@@ -40,7 +40,9 @@ tilts in the direction it accelerates, and props spool up audibly when it is hit
  │   drone rises from the server's pad and hovers in their strike zone
  │   server winds up and sends it over the net
  │
- │   RALLY: each side gets exactly ONE touch before the drone has to cross the net.
+ │   RALLY: each side gets exactly ONE touch before the drone has to cross the net
+ │          (the paddle system ignores a second touch by the same side, and you
+ │          cannot reach over the net).
  │          every successful return = +4 % drone speed (escalation, from the
  │          original prototype), capped at +60 %.
  │
@@ -48,7 +50,6 @@ tilts in the direction it accelerates, and props spool up audibly when it is hit
  │     • drone goes below DEAD_HEIGHT inside a court half  → point for the OTHER side
  │     • drone goes down outside the court                 → point against the LAST HITTER
  │     • drone hits the net (crosses z=0 below NET_HEIGHT) → point against the hitter
- │     • a side touches it twice in a row                  → point against that side
  └── winner of the point serves next (badminton rule).
      Game to 11, win by 2, hard cap 15. Matches are best of 1 or best of 3 (menu).
 ```

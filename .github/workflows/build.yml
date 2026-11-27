@@ -1,0 +1,53 @@
+name: Build
+
+on:
+  push:
+    branches: [master, "claude/**"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  GODOT_VERSION: 4.5.1
+
+jobs:
+  test-and-export:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Godot ${{ env.GODOT_VERSION }}
+        run: |
+          curl -sSL -o godot.zip https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip
+          unzip -q godot.zip
+          echo "GODOT=$PWD/Godot_v${GODOT_VERSION}-stable_linux.x86_64" >> "$GITHUB_ENV"
+
+      - name: Self-tests
+        run: tools/run_selftests.sh
+
+      - name: Smoke test (attract + vs AI)
+        run: |
+          tools/smoke_test.sh 20
+          tools/smoke_test.sh 20 --mode=vs_ai
+
+      - name: Install export templates
+        run: |
+          curl -sSL -o templates.tpz https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_export_templates.tpz
+          mkdir -p ~/.local/share/godot/export_templates/${GODOT_VERSION}.stable
+          unzip -q templates.tpz -d /tmp/tpl
+          mv /tmp/tpl/templates/* ~/.local/share/godot/export_templates/${GODOT_VERSION}.stable/
+
+      - name: Export macOS (universal, ad-hoc signed) and Linux
+        run: |
+          mkdir -p build/macos build/linux
+          cd godot
+          "$GODOT" --headless --export-release "macOS" ../build/macos/Droneball.zip
+          "$GODOT" --headless --export-release "Linux" ../build/linux/Droneball.x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: droneball-macos
+          path: build/macos/Droneball.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: droneball-linux
+          path: build/linux/
