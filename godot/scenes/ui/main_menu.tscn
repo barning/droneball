@@ -3,4 +3,5 @@
 [ext_resource type="Script" path="res://scripts/ui/main_menu.gd" id="1"]
 
 [node name="MainMenu" type="CanvasLayer"]
+layer = 10
 script = ExtResource("1")
