@@ -10,6 +10,7 @@ var _shot_path := ""
 var _shot_delay := 6.0
 var _quit_after := -1.0
 var _t := 0.0
+var _pending_mode: GameConfig.Mode = GameConfig.Mode.VS_AI
 
 
 func _ready() -> void:
@@ -25,16 +26,17 @@ func _ready() -> void:
 			"mode":
 				match val:
 					"vs_ai":
-						GameConfig.mode = GameConfig.Mode.VS_AI
+						_pending_mode = GameConfig.Mode.VS_AI
 						_start_match.call_deferred()
 					"versus":
-						GameConfig.mode = GameConfig.Mode.LOCAL_VERSUS
+						_pending_mode = GameConfig.Mode.LOCAL_VERSUS
 						_start_match.call_deferred()
 
 
 func _start_match() -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame
+	GameConfig.mode = _pending_mode
 	Events.request_start_match.emit()
 
 
