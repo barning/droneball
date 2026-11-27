@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 GODOT="${GODOT:-godot}"
 SECS="${1:-20}"; shift || true
 cd "$ROOT/godot"
-timeout 180 "$GODOT" --headless --path . --import >/dev/null 2>&1
+timeout 180 "$GODOT" --headless --path . --editor --quit >/dev/null 2>&1
 LOG=$(timeout $((SECS + 60)) "$GODOT" --headless --path . --audio-driver Dummy -- --quit-after-sec="$SECS" "$@" 2>&1)
 echo "$LOG" | grep -v -E "^$" | tail -40
 if echo "$LOG" | grep -q -E "SCRIPT ERROR|Parse Error|Failed to load script|ERROR: .*\.gd"; then

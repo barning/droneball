@@ -3,6 +3,7 @@ extends Node
 ##   --shot=/abs/path.png    save a screenshot, then quit
 ##   --shot-delay=6          seconds (real time) before the screenshot (default 6)
 ##   --mode=attract|vs_ai|versus   start directly in that mode
+##   --log-events            print gameplay events (integration debugging)
 ##   --quit-after-sec=20     quit after N real seconds (smoke tests)
 ## Example: godot --path godot -- --mode=vs_ai --shot=/tmp/a.png --shot-delay=8
 
@@ -23,6 +24,7 @@ func _ready() -> void:
 			"shot": _shot_path = val
 			"shot-delay": _shot_delay = val.to_float()
 			"quit-after-sec": _quit_after = val.to_float()
+			"log-events": _connect_logging()
 			"mode":
 				match val:
 					"vs_ai":
@@ -51,3 +53,16 @@ func _process(delta: float) -> void:
 	if _quit_after > 0.0 and _t >= _quit_after:
 		print("[dev] quit-after-sec reached")
 		get_tree().quit()
+
+
+func _connect_logging() -> void:
+	Events.drone_hit.connect(func(side: int, _i: int, shot: Dictionary) -> void:
+		print("[ev %.1f] HIT side=%d kind=%s q=%.2f dur=%.2f target=%s" % [_t, side, shot.get("kind"), shot.get("quality", 0.0), shot.get("duration", 0.0), shot.get("target")]))
+	Events.player_swung.connect(func(side: int, _i: int, contact: bool) -> void:
+		if not contact: print("[ev %.1f] WHIFF side=%d" % [_t, side]))
+	Events.point_scored.connect(func(w: int, reason: String, pos: Vector3) -> void:
+		print("[ev %.1f] POINT winner=%d reason=%s at %s" % [_t, w, reason, pos]))
+	Events.score_changed.connect(func(a: int, b: int, ga: int, gb: int) -> void:
+		print("[ev %.1f] SCORE %d-%d games %d-%d" % [_t, a, b, ga, gb]))
+	Events.serve_started.connect(func(s: int) -> void: print("[ev %.1f] SERVE side=%d" % [_t, s]))
+	Events.match_ended.connect(func(w: int) -> void: print("[ev %.1f] MATCH END winner=%d" % [_t, w]))
