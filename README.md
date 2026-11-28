@@ -16,6 +16,8 @@ autonomous, caged micro-quad. Players carry smart paddles: **hold** to wind up,
 drone's autopilot flies a believable arc over the net to the target. It speeds
 up with every return, just like in the 2014 prototype.
 
+![Rally](docs/screenshots/rally.png)
+
 See **[docs/GAME_DESIGN.md](docs/GAME_DESIGN.md)** for the full design: the
 real-world sport pitch, the game loop, the shot model and the architecture.
 

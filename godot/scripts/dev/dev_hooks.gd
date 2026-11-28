@@ -2,7 +2,7 @@ extends Node
 ## Developer command-line hooks (pass after `--`):
 ##   --shot=/abs/path.png    save a screenshot, then quit
 ##   --shot-delay=6          seconds (real time) before the screenshot (default 6)
-##   --mode=attract|vs_ai|versus   start directly in that mode
+##   --mode=attract|vs_ai|versus|watch   (watch = AI vs AI, broadcast camera, no menu)   start directly in that mode
 ##   --log-events            print gameplay events (integration debugging)
 ##   --quit-after-sec=20     quit after N real seconds (smoke tests)
 ## Example: godot --path godot -- --mode=vs_ai --shot=/tmp/a.png --shot-delay=8
@@ -30,6 +30,8 @@ func _ready() -> void:
 					"vs_ai":
 						_pending_mode = GameConfig.Mode.VS_AI
 						_start_match.call_deferred()
+					"watch":
+						_watch.call_deferred()
 					"versus":
 						_pending_mode = GameConfig.Mode.LOCAL_VERSUS
 						_start_match.call_deferred()
@@ -66,3 +68,13 @@ func _connect_logging() -> void:
 		print("[ev %.1f] SCORE %d-%d games %d-%d" % [_t, a, b, ga, gb]))
 	Events.serve_started.connect(func(s: int) -> void: print("[ev %.1f] SERVE side=%d" % [_t, s]))
 	Events.match_ended.connect(func(w: int) -> void: print("[ev %.1f] MATCH END winner=%d" % [_t, w]))
+
+
+func _watch() -> void:
+	await get_tree().process_frame
+	await get_tree().process_frame
+	var main := get_tree().current_scene
+	if main.get("menu"):
+		main.menu.hide_menu()
+	if main.get("camera_rig"):
+		main.camera_rig.set_attract(false)

@@ -14,6 +14,7 @@ config/icon="res://icon.svg"
 GameConfig="*res://scripts/core/game_config.gd"
 Events="*res://scripts/core/events.gd"
 InputSetup="*res://scripts/core/input_setup.gd"
+Wind="*res://scripts/core/wind.gd"
 DevHooks="*res://scripts/dev/dev_hooks.gd"
 
 [display]
