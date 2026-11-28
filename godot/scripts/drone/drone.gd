@@ -41,6 +41,15 @@ extends Node3D
 signal went_down(position: Vector3, side: int, in_bounds: bool)
 signal hit_net(position: Vector3)
 signal arrived_for_serve()
+## Wave-2 API (stubs; the gameplay agent implements them):
+##   var battery: float                  1.0 full → 0.0. Drains with thrust. Emits Events.battery_changed.
+##   func needs_battery_swap() -> bool  battery < 0.2
+##   func swap_battery() -> void         fly to pad, land, swap pack (~3 s, LED charge animation), battery = 1.
+##                                       Emits Events.pit_stop(true/false) and battery_swapped. A later
+##                                       go_to_serve() must still work (queue it or cancel the swap cleanly).
+##   func celebrate(winner_side: int)   short flourish after a point (e.g. climb + flip, LED in winner colour).
+##                                       Only from DEAD; any go_to_serve()/park() cancels it.
+signal battery_swapped()
 
 enum State { PARKED, RETURNING, TO_SERVE, SERVE_HOVER, FLIGHT, DEAD }
 
@@ -106,6 +115,22 @@ func _physics_process(delta: float) -> void:
 # =====================================================================================
 # Public API
 # =====================================================================================
+
+var battery: float = 1.0
+
+
+func needs_battery_swap() -> bool:
+	return battery < 0.2
+
+
+func swap_battery() -> void:
+	battery = 1.0
+	battery_swapped.emit.call_deferred()
+
+
+func celebrate(_winner_side: int) -> void:
+	pass
+
 
 func park() -> void:
 	tumble_left = 0.0

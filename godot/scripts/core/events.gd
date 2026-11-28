@@ -20,6 +20,12 @@ signal game_ended(winner_side: int)
 signal match_ended(winner_side: int)
 signal rally_changed(hits: int, speed_multiplier: float)
 
+## Drone systems (emitted by Drone)
+signal battery_changed(level: float)          ## 0..1, emitted when it changes by >= 1 %
+signal pit_stop(active: bool)                 ## battery swap started / finished
+## Officiating (emitted by MatchManager): a close call at a line
+signal line_call(position: Vector3, margin_m: float, is_in: bool)
+
 ## Presentation hints
 signal camera_shake(strength: float)
 signal slow_motion(time_scale: float, duration: float)
