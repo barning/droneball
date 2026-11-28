@@ -283,6 +283,11 @@ func animate(dt: float, local_vel: Vector3, charge: float, swing_u: float, overh
 	_visor_mat.emission_energy_multiplier = 0.35 + _ring_strength * 0.8
 
 
+## Contact feedback: the paddle edge flares (strength 0..1).
+func contact_flash(strength: float) -> void:
+	_flash = maxf(_flash, 1.0 + strength)
+
+
 ## World position of the paddle head (for effects).
 func paddle_head_position() -> Vector3:
 	return _paddle.global_transform * Vector3(0, -0.36, 0)

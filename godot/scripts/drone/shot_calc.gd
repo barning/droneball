@@ -12,6 +12,8 @@ class_name ShotCalc
 ##     quality: float            0..1 timing quality (1 = sweet spot)
 ##     speed_multiplier: float   rally escalation
 ##     is_serve: bool
+##     margin: float             optional: how far inside the lines the intended target stays
+##                               (default IN_MARGIN; aggressive players aim closer to the lines)
 ##   output:
 ##     kind: String              "drive" | "smash" | "lob" | "drop" | "serve"
 ##     target: Vector3           planned touchdown point (y = 0). May be out of bounds / short of net on bad timing.
@@ -32,6 +34,8 @@ class_name ShotCalc
 const IN_MARGIN := 0.35            ## intended targets stay this far inside the lines
 const PERFECT_RADIUS := 0.18       ## timing_quality() = 1 within this distance of the sweet spot
 const ZERO_RADIUS := 1.45          ## ... and 0 beyond this
+const SMASH_MIN_CHARGE := 0.55     ## a quick kill at the net needs a little less wind-up than 70 %
+const SMASH_MAX_DEPTH := 4.6       ## hitter |z| for a smash: from the net to mid-court
 
 static var _rng: RandomNumberGenerator = _make_rng()
 
@@ -57,18 +61,19 @@ static func compute(p: Dictionary) -> Dictionary:
 	var q: float = clampf(float(p.get("quality", 1.0)), 0.0, 1.0)
 	var mult: float = maxf(float(p.get("speed_multiplier", 1.0)), 0.1)
 	var is_serve: bool = bool(p.get("is_serve", false))
+	var margin: float = clampf(float(p.get("margin", IN_MARGIN)), 0.05, 1.5)
 	var fwd := float(-side)   # z sign of the opponent's half
 
 	# ---- classification -------------------------------------------------------------
-	var near_net := absf(hitter_pos.z) < 3.5
+	var near_net := absf(hitter_pos.z) < SMASH_MAX_DEPTH
 	var kind := "drive"
 	if is_serve:
 		kind = "serve"
 	elif button == "lob":
 		kind = "lob"
-	elif start.y > Court.SMASH_MIN_HEIGHT and near_net and charge >= 0.7:
+	elif start.y > Court.SMASH_MIN_HEIGHT and near_net and charge >= SMASH_MIN_CHARGE:
 		kind = "smash"
-	elif charge < 0.2 and absf(hitter_pos.z) < 4.0:
+	elif charge < 0.2 and absf(hitter_pos.z) < 5.0:
 		kind = "drop"
 
 	# ---- intended placement & pace per kind ----------------------------------------
@@ -82,16 +87,24 @@ static func compute(p: Dictionary) -> Dictionary:
 	var risk := 1.0           # scatter scale
 	match kind:
 		"serve":
-			depth = 3.9 + aim.y * 1.3 + charge * 0.5
+			# two serves: low & short (aim short: skims the tape, drops fast — hard to attack)
+			# or high & deep (aim deep: a tall arc to the back of the court)
 			x = aim.x * 1.7
-			clearance = 0.85
+			if aim.y < 0.0:
+				depth = 2.5 + (aim.y + 1.0) * 0.9 + charge * 0.3
+				clearance = 0.32
+				t_min = 1.3
+				t_max = 1.6
+			else:
+				depth = 5.0 + aim.y * 1.0 + charge * 0.3
+				clearance = 2.0 + 0.5 * aim.y
+				t_min = 1.6
+				t_max = 2.0
 			hspeed = lerpf(5.5, 7.5, charge)
-			t_min = 1.5
-			t_max = 2.0
 			risk = 0.35
 		"drive":
 			depth = 4.5 + aim.y * 1.7 + (charge - 0.5) * 0.6
-			x = aim.x * 2.5
+			x = aim.x * 2.9
 			clearance = lerpf(1.1, 0.4, charge)
 			hspeed = lerpf(6.5, 12.5, charge)
 			t_min = 0.9
@@ -99,12 +112,14 @@ static func compute(p: Dictionary) -> Dictionary:
 			risk = lerpf(0.8, 1.4, charge)
 		"smash":
 			depth = 3.4 + aim.y * 1.4
-			x = aim.x * 2.3
+			x = aim.x * 2.7
 			clearance = 0.3
-			hspeed = lerpf(13.0, 17.0, (charge - 0.7) / 0.3)
-			t_min = 0.5
+			# from mid-court a smash is a little slower (and riskier) than a kill at the net
+			var far := clampf((absf(hitter_pos.z) - 3.0) / (SMASH_MAX_DEPTH - 3.0), 0.0, 1.0)
+			hspeed = lerpf(12.0, 17.0, (charge - SMASH_MIN_CHARGE) / (1.0 - SMASH_MIN_CHARGE)) * lerpf(1.0, 0.8, far)
+			t_min = lerpf(0.5, 0.65, far)
 			t_max = 0.85
-			risk = 1.3
+			risk = lerpf(1.3, 1.55, far)
 		"drop":
 			depth = 1.4 + aim.y * 0.35
 			x = aim.x * 2.0
@@ -112,7 +127,7 @@ static func compute(p: Dictionary) -> Dictionary:
 			hspeed = 4.0
 			t_min = 1.15
 			t_max = 1.4
-			risk = 0.6
+			risk = 1.1   # touch shot: mistimed drops find the net
 		"lob":
 			depth = 5.3 + aim.y * 0.8
 			x = aim.x * 2.2
@@ -122,14 +137,17 @@ static func compute(p: Dictionary) -> Dictionary:
 			hspeed = 1.0  # unused: lob time comes from apex
 			risk = 0.5
 
-	depth = clampf(depth, 0.9, Court.HALF_LENGTH - IN_MARGIN)
-	x = clampf(x, -(Court.HALF_WIDTH - IN_MARGIN), Court.HALF_WIDTH - IN_MARGIN)
+	if kind == "lob":
+		# a mistimed lob comes up short: an invitation to smash
+		depth -= pow(1.0 - q, 1.2) * 2.6
+	depth = clampf(depth, 0.9, Court.HALF_LENGTH - margin)
+	x = clampf(x, -(Court.HALF_WIDTH - margin), Court.HALF_WIDTH - margin)
 
 	# ---- timing scatter: rewards clean contact, punishes mistimed swings ------------
 	var e := pow(1.0 - q, 1.5) * risk
 	if e > 0.0001:
 		depth += clampf(_rng.randfn(0.0, 1.0), -2.2, 2.2) * e * 1.7
-		x += clampf(_rng.randfn(0.0, 1.0), -2.2, 2.2) * e * 1.4
+		x += clampf(_rng.randfn(0.0, 1.0), -2.2, 2.2) * e * 1.6
 		# mistimed contact mostly flattens the shot (→ net risk), sometimes pops it up
 		var flat := _rng.randf_range(0.25, 1.25) * e * 1.3
 		if _rng.randf() < 0.25:
@@ -141,7 +159,7 @@ static func compute(p: Dictionary) -> Dictionary:
 		# serves are always a moderate, safe-ish arc into the opponent's half
 		depth = clampf(depth, 2.2, Court.HALF_LENGTH - 0.4)
 		x = clampf(x, -(Court.HALF_WIDTH - 0.4), Court.HALF_WIDTH - 0.4)
-		clearance = maxf(clearance, 0.6)
+		clearance = maxf(clearance, 0.22)
 
 	var target := Vector3(x, 0.0, fwd * depth)
 

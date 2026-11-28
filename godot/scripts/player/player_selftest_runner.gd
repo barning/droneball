@@ -251,3 +251,5 @@ func _test_human_brain() -> void:
 	var d2 := hb1.wants_dash()
 	Input.action_release("p1_dash")
 	_check(d1 and not d2, "HumanBrain dash is edge-triggered")
+	_check(hb1.device_index() == 0 and hb2.device_index() == 1, "HumanBrain rumbles its own pad (p1 = 0, p2 = 1)")
+	hb2.on_contact({"kind": "smash", "power": 1.0})   # no pad connected: must be a harmless no-op

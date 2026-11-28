@@ -62,3 +62,30 @@ func get_swing_button() -> String:
 
 func wants_dash() -> bool:
 	return _dash_now
+
+
+## Gamepad index for this brain's prefix (p1_ = pad 0, p2_ = pad 1), see InputSetup.
+func device_index() -> int:
+	return 1 if prefix.begins_with("p2") else 0
+
+
+## Rumble on contact: a short weak buzz for touch shots, a hard thump for smashes.
+func on_contact(shot: Dictionary) -> void:
+	var dev := device_index()
+	if not Input.get_connected_joypads().has(dev):
+		return
+	var kind := str(shot.get("kind", "drive"))
+	var power := clampf(float(shot.get("power", 0.5)), 0.0, 1.0)
+	var weak := 0.25 + 0.35 * power
+	var strong := 0.1 + 0.45 * power
+	var dur := 0.08 + 0.06 * power
+	match kind:
+		"smash":
+			weak = 0.6
+			strong = 1.0
+			dur = 0.22
+		"drop", "lob":
+			weak = 0.3
+			strong = 0.0
+			dur = 0.07
+	Input.start_joy_vibration(dev, weak, strong, dur)

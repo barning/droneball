@@ -9,6 +9,8 @@ extends RefCounted
 ##   is_swing_held(): true while the hit or lob button is held (wind-up). The swing fires on release.
 ##   get_swing_button(): "hit" or "lob" — which button started the current hold.
 ##   wants_dash(): true on the frame a dash is requested.
+##   get_aim_margin(): how far inside the lines the intended target stays (ShotCalc "margin").
+##   on_contact(shot): called by the player right after its paddle struck the drone (feedback hook).
 
 var player: Node3D   ## CourtPlayer
 var drone: Node3D    ## Drone
@@ -41,3 +43,11 @@ func get_swing_button() -> String:
 
 func wants_dash() -> bool:
 	return false
+
+
+func get_aim_margin() -> float:
+	return ShotCalc.IN_MARGIN
+
+
+func on_contact(_shot: Dictionary) -> void:
+	pass
