@@ -6,7 +6,9 @@ extends Node3D
 ## Ground (court surface) at y = 0.
 ##
 ## Reacts to: Events.drone_net (net flash), Events.score_changed (park scoreboard),
-## Events.serve_started / drone_hit (launch pad pulse).
+## Events.serve_started / drone_hit (launch pad pulse), Events.line_call / battery_changed
+## (referee console monitors). Children: Crowd (spectators + crowd audio), ArenaWind (flags,
+## windsocks, tree sway, drifting leaves — all driven by the Wind autoload).
 
 const CourtShader := preload("res://shaders/court.gdshader")
 const LawnShader := preload("res://shaders/lawn.gdshader")
@@ -25,6 +27,8 @@ const SERVICE_LINE := 2.0
 
 var props: ArenaProps
 var net: LightNet
+var crowd: Crowd
+var wind_fx: ArenaWind
 var environment: Environment
 var moon: DirectionalLight3D
 
@@ -33,6 +37,11 @@ var _pad_pulse := 0.0
 var _score_label: Label3D
 var _games_label: Label3D
 var _ambience: AudioStreamPlayer
+var _monitor_call: Label3D
+var _monitor_status: Label3D
+var _call_hold := 0.0
+var _battery := 1.0
+var _status_t := 0.0
 
 
 func _ready() -> void:
@@ -45,11 +54,20 @@ func _ready() -> void:
 	_build_park()
 	_build_scoreboard()
 	_build_ambience()
+	wind_fx = ArenaWind.new()
+	wind_fx.name = "WindFx"
+	add_child(wind_fx)
+	wind_fx.build(props, FENCE_HX, FENCE_HZ, -11.0, FLOOD_HEIGHT_FAR)
+	crowd = Crowd.new()
+	crowd.name = "Crowd"
+	add_child(crowd)
 
 	Events.drone_net.connect(_on_drone_net)
 	Events.score_changed.connect(_on_score_changed)
 	Events.serve_started.connect(_on_serve_started)
 	Events.match_started.connect(_on_match_started)
+	Events.line_call.connect(_on_line_call)
+	Events.battery_changed.connect(func(level: float) -> void: _battery = level)
 
 
 # --------------------------------------------------------------------------- environment
@@ -233,6 +251,10 @@ func _build_pad_and_console() -> void:
 		kit.box(Vector3(0.04, 0.32, 0.5), ArenaMeshKit.xf(Vector3(0.12, 1.1, zz), Vector3(0, 0, 12)), panel_mat)
 		kit.box(Vector3(0.01, 0.27, 0.45), ArenaMeshKit.xf(Vector3(0.095, 1.1, zz), Vector3(0, 0, 12)), screen_mat)
 		kit.box(Vector3(0.03, 0.2, 0.03), ArenaMeshKit.xf(Vector3(0.16, 0.95, zz)), props.mat_dark_metal)
+	# Monitor read-outs: line calls (far screen) and drone status (near screen).
+	_monitor_call = _monitor_label(console, -0.45)
+	_monitor_status = _monitor_label(console, 0.45)
+	_show_call_idle()
 	var cmi := MeshInstance3D.new()
 	cmi.name = "Table"
 	cmi.mesh = kit.build()
@@ -258,6 +280,39 @@ func _build_pad_and_console() -> void:
 	sub.position = Vector3(-0.365, 0.33, 0)
 	sub.rotation_degrees.y = -90.0
 	console.add_child(sub)
+
+
+func _monitor_label(console: Node3D, z: float) -> Label3D:
+	var l := Label3D.new()
+	l.font_size = 40
+	l.pixel_size = 0.0011
+	l.outline_size = 0
+	l.shaded = false
+	l.line_spacing = -4.0
+	l.width = 380.0
+	l.autowrap_mode = TextServer.AUTOWRAP_OFF
+	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	l.basis = Basis(Vector3.BACK, deg_to_rad(12.0)) * Basis(Vector3.UP, deg_to_rad(-90.0))
+	l.position = Vector3(0.084, 1.1, z) + l.basis * Vector3(0, 0, 0.002)
+	console.add_child(l)
+	return l
+
+
+func _show_call_idle() -> void:
+	_monitor_call.text = "HAWK-EYE\nLINE CALLS\n· READY ·"
+	_monitor_call.modulate = Color(0.55, 0.85, 1.0) * 1.6
+
+
+func _on_line_call(_pos: Vector3, margin_m: float, is_in: bool) -> void:
+	_monitor_call.text = "%s\n%d cm\nHAWK-EYE" % ["IN" if is_in else "OUT", roundi(margin_m * 100.0)]
+	_monitor_call.modulate = (Color(0.45, 1.0, 0.55) if is_in else Color(1.0, 0.35, 0.3)) * 2.2
+	_call_hold = 6.0
+
+
+func _update_status_monitor() -> void:
+	var w: Vector3 = Wind.velocity
+	_monitor_status.text = "DRONE %d%%\nWIND %.1f m/s\nREF SYS OK" % [roundi(_battery * 100.0), w.length()]
+	_monitor_status.modulate = (Color(1.0, 0.75, 0.3) if _battery < 0.25 else Color(0.55, 0.85, 1.0)) * 1.6
 
 
 # --------------------------------------------------------------------------- fence + floodlights
@@ -430,6 +485,14 @@ func _exit_tree() -> void:
 
 
 func _process(delta: float) -> void:
+	if _call_hold > 0.0:
+		_call_hold -= delta
+		if _call_hold <= 0.0:
+			_show_call_idle()
+	_status_t -= delta
+	if _status_t <= 0.0:
+		_status_t = 0.5
+		_update_status_monitor()
 	if _pad_pulse > 0.0:
 		_pad_pulse = maxf(0.0, _pad_pulse - delta * 1.5)
 		_pad_mat.set_shader_parameter("pulse", _pad_pulse)

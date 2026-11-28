@@ -1,8 +1,12 @@
 extends CanvasLayer
 ## In-game HUD: broadcast scorebug, rally/speed strip, game/match-point callouts, animated
 ## point banners, serve prompt, F1 controls card and a tiny LIVE bug in attract mode.
-## Listens to Events only (+ reads GameConfig). Also owns the pause menu and the
+## Wave 2: drone battery + wind chips beside the info strip, Hawk-Eye line-call card
+## (Events.line_call), pit-stop card (Events.pit_stop / battery_changed), and point badges
+## (ACE, "3 IN A ROW", "RALLY OF THE MATCH").
+## Listens to Events only (+ reads GameConfig, Wind). Also owns the pause menu and the
 ## match-result screen (instantiated as children, so main.gd needs no changes).
+## `-- --mode=watch` (AI vs AI broadcast) shows the full broadcast HUD instead of the LIVE bug.
 
 const PauseMenuScene := preload("res://scenes/ui/pause_menu.tscn")
 const ResultScene := preload("res://scenes/ui/result_screen.tscn")
@@ -15,6 +19,9 @@ const REASON_LINES := {
 	"NET": "Into the net",
 	"FAULT": "Serve fault",
 }
+
+const STREAK_CALLOUT := 3
+const RALLY_OF_MATCH_MIN := 6
 
 static var _controls_seen := false
 
@@ -34,6 +41,12 @@ var _speed_fill: ColorRect
 var _callout: PanelContainer
 var _callout_lbl: Label
 var _callout_tween: Tween
+var _info_row: HBoxContainer
+var _chips := StatusChips.new()
+var _line_card: LineCallCard
+var _pit_card: PitStopCard
+var _banner_badge: PanelContainer
+var _banner_badge_lbl: Label
 
 var _banner: VBoxContainer
 var _banner_band: PanelContainer
@@ -72,6 +85,12 @@ var _server := 0
 var _game_number := 1
 var _rally_hits := 0
 var _rally_mult := 1.0
+var _watch := false
+var _streak_side := 0
+var _streak := 0
+var _longest_rally := 0
+var _battery := 1.0
+var _demo_hold := 0.0
 
 
 func _ready() -> void:
@@ -88,6 +107,7 @@ func _ready() -> void:
 	_build_prompt()
 	_build_controls()
 	_build_mini()
+	_build_wave2()
 
 	_pause_menu = PauseMenuScene.instantiate()
 	add_child(_pause_menu)
@@ -102,8 +122,13 @@ func _ready() -> void:
 	Events.match_ended.connect(_on_match_ended)
 	Events.rally_changed.connect(_on_rally_changed)
 	Events.drone_hit.connect(_on_drone_hit)
+	Events.line_call.connect(_on_line_call)
+	Events.pit_stop.connect(_on_pit_stop)
+	Events.battery_changed.connect(_on_battery_changed)
 
+	_watch = OS.get_cmdline_user_args().has("--mode=watch")
 	_apply_mode()
+	_dev_demo()
 
 
 # ======================================================================== building
@@ -164,8 +189,13 @@ func _build_scoreboard() -> void:
 	_speed_bar.add_child(_speed_fill)
 	info.add_child(_speed_bar)
 	_info_plate = UiTheme.plate(info, Color(0.03, 0.045, 0.08, 0.78), 0, 16, 5)
-	_info_plate.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
-	_top.add_child(_info_plate)
+	_info_row = UiTheme.hbox(6)
+	_info_row.alignment = BoxContainer.ALIGNMENT_CENTER
+	_info_row.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	_info_row.add_child(_chips.make_battery())
+	_info_row.add_child(_info_plate)
+	_info_row.add_child(_chips.make_wind())
+	_top.add_child(_info_row)
 
 	_callout_lbl = UiTheme.label("GAME POINT", 16, UiTheme.INK, 900, 0.1, true, 3)
 	_callout_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -252,6 +282,23 @@ func _build_banner() -> void:
 	_banner.offset_top = -150
 	_banner.offset_bottom = -150
 	_root.add_child(_banner)
+
+	_banner_badge_lbl = UiTheme.label("ACE", 17, UiTheme.INK, 900, 0.1, true, 3)
+	_banner_badge_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_banner_badge = PanelContainer.new()
+	_banner_badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var bsb := UiTheme.box(UiTheme.GOLD, 0, Color(0, 0, 0, 0), 0, 22, 5)
+	bsb.skew = Vector2(0.22, 0)
+	bsb.anti_aliasing = false
+	_banner_badge.add_theme_stylebox_override("panel", bsb)
+	_banner_badge.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	_banner_badge.add_child(_banner_badge_lbl)
+	_banner.add_child(_banner_badge)
+	var bgap := Control.new()
+	bgap.custom_minimum_size = Vector2(0, 8)
+	bgap.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_banner_badge.set_meta("gap", bgap)
+	_banner.add_child(bgap)
 
 	_banner_band = PanelContainer.new()
 	_banner_band.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -421,28 +468,37 @@ func _build_mini() -> void:
 # ======================================================================== state
 
 func _apply_mode() -> void:
-	var attract := _mode == GameConfig.Mode.ATTRACT
+	var attract := not _broadcast()
 	_top.visible = not attract
-	_hint_plate.visible = not attract and not _controls_card.visible
+	_hint_plate.visible = _mode != GameConfig.Mode.ATTRACT and not _controls_card.visible
 	_mini.visible = attract
 	if attract:
 		_controls_card.visible = false
 		_prompt.visible = false
 		_banner.visible = false
+		_line_card.hide_now()
+		_pit_card.hide_now()
 	_name_lbl[1].text = "P1"
 	_tag_lbl[1].text = "PLAYER 1" if _mode == GameConfig.Mode.LOCAL_VERSUS else "YOU"
-	if _mode == GameConfig.Mode.LOCAL_VERSUS:
+	if _mode == GameConfig.Mode.ATTRACT:
+		_name_lbl[1].text = "CPU 1"
+		_tag_lbl[1].text = "HARD AI"
+		_name_lbl[-1].text = "CPU 2"
+		_tag_lbl[-1].text = "HARD AI"
+	elif _mode == GameConfig.Mode.LOCAL_VERSUS:
 		_name_lbl[-1].text = "P2"
 		_tag_lbl[-1].text = "PLAYER 2"
 	else:
 		_name_lbl[-1].text = "CPU"
 		_tag_lbl[-1].text = GameConfig.difficulty_name().to_upper()
-	_games_caption.text = "GAMES" if GameConfig.games_to_win > 1 else "GAME TO"
+	_games_caption.text = "GAMES" if _games_to_win() > 1 else "GAME TO"
 	_fill_controls_grid()
 	_refresh_score()
 
 
 func _side_name(side: int) -> String:
+	if _mode == GameConfig.Mode.ATTRACT:
+		return "CPU 1" if side > 0 else "CPU 2"
 	if side > 0:
 		return "P1"
 	return "P2" if _mode == GameConfig.Mode.LOCAL_VERSUS else "CPU"
@@ -461,6 +517,12 @@ func _on_match_started() -> void:
 	_hide_prompt()
 	_set_callout("", 0)
 	_controls_card.visible = false
+	_streak_side = 0
+	_streak = 0
+	_longest_rally = 0
+	_line_card.hide_now()
+	_pit_card.hide_now()
+	_chips.set_swapping(false)
 	_apply_mode()
 	if _mode != GameConfig.Mode.ATTRACT and not _controls_seen:
 		_controls_seen = true
@@ -487,10 +549,10 @@ func _on_score_changed(sp: int, sn: int, gp: int, gn: int) -> void:
 func _refresh_score() -> void:
 	_pts_lbl[1].text = str(_score[1])
 	_pts_lbl[-1].text = str(_score[-1])
-	if GameConfig.games_to_win > 1:
+	if _games_to_win() > 1:
 		_games_lbl.text = "%d – %d" % [_games[1], _games[-1]]
 	else:
-		_games_lbl.text = str(GameConfig.points_to_win)
+		_games_lbl.text = str(_points_to_win())
 	_mini_pos.text = str(_score[1])
 	_mini_neg.text = str(_score[-1])
 
@@ -542,11 +604,11 @@ func _update_info() -> void:
 	_speed_bar.visible = false
 	_info_lbl.add_theme_color_override("font_color", UiTheme.TEXT_DIM)
 	var parts: Array[String] = []
-	if GameConfig.games_to_win > 1:
-		parts.append("GAME %d  ·  BEST OF %d" % [_game_number, GameConfig.games_to_win * 2 - 1])
+	if _games_to_win() > 1:
+		parts.append("GAME %d  ·  BEST OF %d" % [_game_number, _games_to_win() * 2 - 1])
 	else:
 		parts.append("SINGLE GAME")
-	parts.append("FIRST TO %d" % GameConfig.points_to_win)
+	parts.append("FIRST TO %d" % _points_to_win())
 	if _server != 0:
 		parts.append("%s TO SERVE" % _side_name(_server))
 	_info_lbl.text = "   ·   ".join(parts)
@@ -557,16 +619,16 @@ func _update_info() -> void:
 func _is_game_point(side: int) -> bool:
 	var s: int = _score[side] + 1
 	var o: int = _score[-side]
-	return s >= GameConfig.points_cap or (s >= GameConfig.points_to_win and s - o >= GameConfig.win_by)
+	return s >= _points_cap() or (s >= _points_to_win() and s - o >= 2)
 
 
 func _update_callout() -> void:
-	if _mode == GameConfig.Mode.ATTRACT:
+	if not _broadcast():
 		_set_callout("", 0)
 		return
 	for side: int in [1, -1]:
 		if _is_game_point(side):
-			var is_match: bool = _games[side] + 1 >= GameConfig.games_to_win
+			var is_match: bool = _games[side] + 1 >= _games_to_win()
 			_set_callout(("MATCH POINT" if is_match else "GAME POINT") + "  ·  " + _side_name(side), side)
 			return
 	_set_callout("", 0)
@@ -600,23 +662,46 @@ func _set_callout(text: String, side: int) -> void:
 
 # ======================================================================== banners
 
+## Streak / rally bookkeeping for this point; returns badge texts ("ACE" first if any).
+func _point_badges(winner: int, reason: String) -> PackedStringArray:
+	var out := PackedStringArray()
+	if reason == "DOWN" and _rally_hits == 1 and winner == _server:
+		out.append("ACE")
+	if winner == _streak_side:
+		_streak += 1
+	else:
+		_streak_side = winner
+		_streak = 1
+	if _rally_hits > _longest_rally:
+		if _rally_hits >= RALLY_OF_MATCH_MIN:
+			out.append("RALLY OF THE MATCH  ·  %d HITS" % _rally_hits)
+		_longest_rally = _rally_hits
+	if _streak >= STREAK_CALLOUT:
+		out.append("%d IN A ROW  ·  %s" % [_streak, _side_name(winner)])
+	return out
+
+
 func _on_point_scored(winner: int, reason: String, _pos: Vector3) -> void:
 	_hide_prompt()
 	if _controls_card.visible:
 		_set_controls_visible(false)
-	if _mode == GameConfig.Mode.ATTRACT:
+	if not _broadcast():
 		return
+	var badges := _point_badges(winner, reason)
+	var ace := badges.has("ACE")
+	badges.erase("ACE")
 	_queue_banner({
-		"word": REASON_WORDS.get(reason, reason),
+		"word": "ACE!" if ace else REASON_WORDS.get(reason, reason),
 		"sub": "POINT  ·  %s" % _side_name(winner),
-		"line": REASON_LINES.get(reason, ""),
+		"line": "Serve unreturned" if ace else REASON_LINES.get(reason, ""),
 		"side": winner,
-		"hold": 1.15,
+		"hold": 1.15 if badges.is_empty() else 1.45,
+		"badge": "   ·   ".join(badges),
 	})
 
 
 func _on_game_ended(winner: int) -> void:
-	if _mode == GameConfig.Mode.ATTRACT:
+	if not _broadcast():
 		return
 	_queue_banner({"word": "GAME", "sub": "%s  ·  GAME %d" % [_side_name(winner), _game_number],
 		"line": "", "side": winner, "hold": 1.4, "kind": "game", "score_line": true})
@@ -625,7 +710,7 @@ func _on_game_ended(winner: int) -> void:
 func _on_match_ended(winner: int) -> void:
 	_hide_prompt()
 	_set_callout("", 0)
-	if _mode == GameConfig.Mode.ATTRACT:
+	if not _broadcast():
 		return
 	if not _banner_queue.is_empty() and _banner_queue.back().get("kind", "") == "game":
 		_banner_queue.pop_back()
@@ -667,10 +752,14 @@ func _play_banner(d: Dictionary, gen: int) -> void:
 	var line: String = d.get("line", "")
 	if d.get("score_line", false):
 		line = "%d – %d" % [_score[side], _score[-side]]
-		if GameConfig.games_to_win > 1:
+		if _games_to_win() > 1:
 			line += "      GAMES %d – %d" % [_games[side], _games[-side]]
 	_banner_line.text = line
 	_banner_line_plate.visible = line != ""
+	var badge: String = d.get("badge", "")
+	_banner_badge_lbl.text = badge
+	_banner_badge.visible = badge != ""
+	(_banner_badge.get_meta("gap") as Control).visible = badge != ""
 	(_banner_band.get_theme_stylebox("panel") as StyleBoxFlat).border_color = col
 	(_banner_sub_plate.get_theme_stylebox("panel") as StyleBoxFlat).bg_color = col
 	_banner.visible = true
@@ -686,7 +775,7 @@ func _play_banner(d: Dictionary, gen: int) -> void:
 	tw.set_parallel(true)
 	tw.tween_property(_banner, "modulate:a", 1.0, 0.16)
 	tw.tween_property(_banner, "scale", Vector2.ONE, 0.32).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
-	tw.chain().tween_interval(float(d.get("hold", 1.2)))
+	tw.chain().tween_interval(float(d.get("hold", 1.2)) + _demo_hold)
 	tw.chain().tween_property(_banner, "modulate:a", 0.0, 0.25)
 	tw.parallel().tween_property(_banner, "scale", Vector2(0.92, 0.92), 0.25).set_trans(Tween.TRANS_QUAD).set_ease(Tween.EASE_IN)
 	await tw.finished
@@ -771,3 +860,96 @@ func _pop(c: Control, amount: float = 1.3) -> void:
 	c.scale = Vector2(amount, amount)
 	var tw := create_tween().set_ignore_time_scale(true)
 	tw.tween_property(c, "scale", Vector2.ONE, 0.35).set_trans(Tween.TRANS_BACK).set_ease(Tween.EASE_OUT)
+
+
+# ======================================================================== wave 2
+
+## Full broadcast HUD: real matches, and AI vs AI when launched with --mode=watch.
+func _broadcast() -> bool:
+	return _mode != GameConfig.Mode.ATTRACT or _watch
+
+
+func _points_to_win() -> int:
+	return MatchManager.ATTRACT_POINTS if _mode == GameConfig.Mode.ATTRACT else GameConfig.points_to_win
+
+
+func _points_cap() -> int:
+	return MatchManager.ATTRACT_POINTS + 3 if _mode == GameConfig.Mode.ATTRACT else GameConfig.points_cap
+
+
+func _games_to_win() -> int:
+	return 1 if _mode == GameConfig.Mode.ATTRACT else GameConfig.games_to_win
+
+
+func _build_wave2() -> void:
+	_line_card = LineCallCard.new()
+	_line_card.anchor_left = 1.0
+	_line_card.anchor_right = 1.0
+	_line_card.anchor_top = 0.5
+	_line_card.anchor_bottom = 0.5
+	_line_card.grow_horizontal = Control.GROW_DIRECTION_BEGIN
+	_line_card.grow_vertical = Control.GROW_DIRECTION_BOTH
+	_line_card.offset_left = -28
+	_line_card.offset_right = -28
+	_line_card.offset_top = -40
+	_line_card.offset_bottom = -40
+	_root.add_child(_line_card)
+
+	_pit_card = PitStopCard.new()
+	_pit_card.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM)
+	_pit_card.grow_horizontal = Control.GROW_DIRECTION_BOTH
+	_pit_card.grow_vertical = Control.GROW_DIRECTION_BEGIN
+	_pit_card.offset_bottom = -54
+	_root.add_child(_pit_card)
+
+
+func _on_line_call(pos: Vector3, margin_m: float, is_in: bool) -> void:
+	if not _broadcast():
+		return
+	_line_card.show_call(pos, margin_m, is_in)
+
+
+func _on_pit_stop(active: bool) -> void:
+	_chips.set_swapping(active)
+	if active:
+		_hide_prompt()
+		if _broadcast():
+			_pit_card.begin(_battery)
+	else:
+		_battery = 1.0
+		_pit_card.finish()
+
+
+func _on_battery_changed(level: float) -> void:
+	_battery = level
+	_chips.set_battery(level)
+	_pit_card.set_level(level)
+
+
+func _process(delta: float) -> void:
+	if _top.visible:
+		_chips.update_wind(delta)
+
+
+## Dev only (screenshots): `-- --mode=watch --hud-demo` fires a fake line call and pit stop a
+## few seconds in; `--hud-demo=point` fakes a 14-hit rally won by the near side (banner badges,
+## crowd celebration). Software rendering runs far slower than real time, so cards hold longer.
+func _dev_demo() -> void:
+	var args := OS.get_cmdline_user_args()
+	if args.has("--hud-demo=point"):
+		await get_tree().create_timer(2.0, false).timeout
+		_longest_rally = 9
+		_demo_hold = 60.0
+		_streak_side = 1
+		_streak = 2
+		Events.rally_changed.emit(14, 1.6)
+		Events.point_scored.emit(1, "DOWN", Vector3(1.0, 0.4, -4.0))
+		return
+	if not args.has("--hud-demo"):
+		return
+	await get_tree().create_timer(2.0, false).timeout
+	Events.battery_changed.emit(0.16)
+	Events.line_call.emit(Vector3(2.4, 0.0, -6.57), 0.07, false)
+	_line_card.show_call(Vector3(2.4, 0.0, -6.57), 0.07, false, 60.0)
+	await get_tree().create_timer(0.8, false).timeout
+	Events.pit_stop.emit(true)

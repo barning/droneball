@@ -12,9 +12,15 @@ extends Node
 ##   var phase: Phase              — IDLE, SERVE, RALLY, POINT, ENDED
 ##   var rally_hits: int           — strikes this point (serve included)
 ##   var points_to_win / win_by / points_cap / games_to_win — the rules in force for this match
+##   var longest_rally: int        — most strikes in one point this match
 ## Listens: drone.went_down, drone.hit_net, Events.drone_hit
 ## Emits: Events.match_started, serve_started, point_scored, score_changed, game_ended,
-##        match_ended, rally_changed, slow_motion, camera_focus, camera_shake
+##        match_ended, rally_changed, slow_motion, camera_focus, camera_shake, line_call
+## Calls (wave 2): drone.celebrate(winner) after a long rally (>= 8 hits), a smash winner or
+##        the match-winning point; drone.swap_battery() between points when
+##        drone.needs_battery_swap() (or between games when battery < 0.5), then waits for
+##        drone.battery_swapped (timeout PIT_STOP_TIMEOUT) before the next serve.
+##        Wind.reroll() at match start.
 ## Sets: drone.speed_multiplier, player.can_move / can_swing / is_serving, player.reset_to()
 ##
 ## Rules (docs/GAME_DESIGN.md §2):
@@ -29,11 +35,16 @@ enum Phase { IDLE, SERVE, RALLY, POINT, ENDED }
 const POINT_SOUND_PATH := "res://audio/point.wav"
 const ATTRACT_POINTS := 7
 const ATTRACT_RESTART_DELAY := 5.0
+const LINE_CALL_RANGE := 0.25        ## touchdowns this close to a boundary line get a line call
+const LONG_RALLY := 8                ## hits that make a rally "long" (celebration, crowd)
+const PIT_STOP_TIMEOUT := 6.0        ## safety net if the drone never reports battery_swapped
+const GAME_BREAK_SWAP_LEVEL := 0.5   ## swap at a game break below this charge
 
 ## Delays (game seconds). The self-test sets [member instant] to run every wait synchronously.
 var first_serve_delay := 1.0
 var point_pause := 2.5
 var game_pause := 3.6
+var celebrate_delay := 0.7
 var instant := false
 
 var drone: Drone
@@ -45,6 +56,8 @@ var phase: Phase = Phase.IDLE
 var rally_hits := 0
 var game_number := 1
 var is_attract := false
+var longest_rally := 0
+var pit_stops := 0
 
 var points_to_win := 11
 var win_by := 2
@@ -52,6 +65,8 @@ var points_cap := 15
 var games_to_win := 1
 
 var _gen := 0
+var _last_shot_kind := ""
+var _swap_done := false
 var _point_sound: AudioStreamPlayer
 
 
@@ -100,7 +115,10 @@ func start_match() -> void:
 	score = {1: 0, -1: 0}
 	games = {1: 0, -1: 0}
 	game_number = 1
+	longest_rally = 0
+	pit_stops = 0
 	_set_rally(0)
+	Wind.reroll()
 	Events.match_started.emit()
 	_emit_score()
 	_set_players_swing(false)
@@ -128,6 +146,7 @@ func stop_match() -> void:
 
 func _start_serve() -> void:
 	phase = Phase.SERVE
+	_last_shot_kind = ""
 	_set_rally(0)
 	for p: CourtPlayer in players:
 		var serving := p.side == server_side
@@ -152,6 +171,7 @@ func _on_drone_hit(side: int, _player_index: int, shot: Dictionary) -> void:
 			_set_rally(rally_hits + 1)
 		_:
 			return
+	_last_shot_kind = String(shot.get("kind", ""))
 	if side != 0 and drone:
 		drone.speed_multiplier = speed_for_hits(rally_hits)
 	if String(shot.get("kind", "")) == "smash" and GameConfig.camera_shake_enabled:
@@ -177,10 +197,27 @@ func _on_drone_went_down(pos: Vector3, side: int, in_bounds: bool) -> void:
 	var hitter := drone.last_hitter_side if drone else 0
 	if phase == Phase.SERVE or hitter == 0:
 		_award_point(-server_side, "FAULT", pos)
-	elif in_bounds and side != 0:
-		_award_point(-side, "DOWN", pos)
+		return
+	var margin := boundary_margin(pos)
+	var close := absf(margin) <= LINE_CALL_RANGE
+	if close:
+		Events.line_call.emit(Vector3(pos.x, 0.0, pos.z), absf(margin), in_bounds)
+	if in_bounds and side != 0:
+		_award_point(-side, "DOWN", pos, close)
 	else:
-		_award_point(-hitter, "OUT", pos)
+		_award_point(-hitter, "OUT", pos, close)
+
+
+## Signed distance (m) from [param pos] to the court's outer boundary lines:
+## > 0 inside the court, < 0 outside (Euclidean beyond a corner).
+static func boundary_margin(pos: Vector3) -> float:
+	var dx := Court.HALF_WIDTH - absf(pos.x)
+	var dz := Court.HALF_LENGTH - absf(pos.z)
+	if dx >= 0.0 and dz >= 0.0:
+		return minf(dx, dz)
+	if dx < 0.0 and dz < 0.0:
+		return -Vector2(dx, dz).length()
+	return minf(dx, dz)
 
 
 func _on_drone_hit_net(pos: Vector3) -> void:
@@ -193,10 +230,12 @@ func _on_drone_hit_net(pos: Vector3) -> void:
 		_award_point(-hitter, "NET", pos)
 
 
-func _award_point(winner: int, reason: String, pos: Vector3) -> void:
+func _award_point(winner: int, reason: String, pos: Vector3, is_line_call: bool = false) -> void:
 	var gen := _gen
 	phase = Phase.POINT
-	var long_rally := rally_hits >= 8
+	var long_rally := rally_hits >= LONG_RALLY
+	var smash_winner := _last_shot_kind == "smash" and drone != null and drone.last_hitter_side == winner
+	longest_rally = maxi(longest_rally, rally_hits)
 	_set_players_swing(false)
 	for p: CourtPlayer in players:
 		p.is_serving = false
@@ -208,7 +247,11 @@ func _award_point(winner: int, reason: String, pos: Vector3) -> void:
 
 	Events.point_scored.emit(winner, reason, pos)
 	Events.slow_motion.emit(0.35, 0.6)
-	Events.camera_focus.emit(pos, 1.2)
+	if is_line_call:
+		# Hawk-Eye beat: hold the camera on the mark a little longer.
+		Events.camera_focus.emit(Vector3(pos.x, 0.0, pos.z), 2.0)
+	else:
+		Events.camera_focus.emit(pos, 1.2)
 	if GameConfig.camera_shake_enabled and (game_over or long_rally):
 		Events.camera_shake.emit(0.6 if match_over else 0.35)
 	if _point_sound and _point_sound.stream and _point_sound.is_inside_tree():
@@ -223,24 +266,66 @@ func _award_point(winner: int, reason: String, pos: Vector3) -> void:
 			Events.match_ended.emit(winner)
 			if drone:
 				drone.speed_multiplier = 1.0
+			_celebrate_later(winner, gen)
 			if is_attract:
 				await _wait(ATTRACT_RESTART_DELAY)
 				if gen != _gen:
 					return
 				start_match()
 			return
+		_celebrate_later(winner, gen)
 		await _wait(game_pause)
 		if gen != _gen:
 			return
 		score = {1: 0, -1: 0}
 		game_number += 1
 		_emit_score()
+		if drone and (drone.needs_battery_swap() or drone.battery < GAME_BREAK_SWAP_LEVEL):
+			await _pit_stop(gen)
+			if gen != _gen:
+				return
 	else:
 		_emit_score()
+		if long_rally or smash_winner:
+			_celebrate_later(winner, gen)
 		await _wait(point_pause)
 		if gen != _gen:
 			return
+		if drone and drone.needs_battery_swap():
+			await _pit_stop(gen)
+			if gen != _gen:
+				return
 	_start_serve()
+
+
+## Let the slow-mo beat play, then the drone does its flourish (it must be DEAD by then).
+func _celebrate_later(winner: int, gen: int) -> void:
+	await _wait(celebrate_delay)
+	if gen != _gen or drone == null:
+		return
+	drone.celebrate(winner)
+
+
+## Battery swap at the pad. Waits for drone.battery_swapped (or PIT_STOP_TIMEOUT game seconds).
+func _pit_stop(gen: int) -> void:
+	pit_stops += 1
+	_swap_done = false
+	if not drone.battery_swapped.is_connected(_on_battery_swapped):
+		drone.battery_swapped.connect(_on_battery_swapped)
+	drone.swap_battery()
+	if instant or not is_inside_tree():
+		return
+	var waited := 0.0
+	while not _swap_done and waited < PIT_STOP_TIMEOUT:
+		await get_tree().process_frame
+		if gen != _gen:
+			return
+		if not get_tree().paused:
+			waited += get_process_delta_time()
+
+
+func _on_battery_swapped() -> void:
+	_swap_done = true
 
 
 func _is_game_won(side: int) -> bool:

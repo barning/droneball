@@ -8,6 +8,16 @@ class FakeDrone:
 	extends Drone
 	var serve_calls: Array[int] = []
 	var park_calls := 0
+	var swap_calls := 0
+	var celebrations: Array[int] = []
+
+	func swap_battery() -> void:
+		swap_calls += 1
+		battery = 1.0
+		battery_swapped.emit()
+
+	func celebrate(winner_side: int) -> void:
+		celebrations.append(winner_side)
 
 	func park() -> void:
 		park_calls += 1
@@ -65,6 +75,9 @@ func run() -> void:
 	_test_best_of_three()
 	_test_stop_cancels()
 	_test_attract_rules()
+	_test_line_calls()
+	_test_celebrations()
+	_test_pit_stops()
 
 	for p in _players:
 		p.free()
@@ -296,4 +309,83 @@ func _test_attract_rules() -> void:
 	_new_match(11, 2, GameConfig.Mode.ATTRACT)
 	_check(_mm.points_to_win == 7 and _mm.games_to_win == 1, "attract plays short single games")
 	_check(GameConfig.points_to_win == 11, "attract does not overwrite GameConfig")
+	_mm.stop_match()
+
+
+func _test_line_calls() -> void:
+	print("line calls")
+	_check(is_equal_approx(MatchManager.boundary_margin(Vector3(2.9, 0, -3)), 0.1), "margin inside side line")
+	_check(is_equal_approx(MatchManager.boundary_margin(Vector3(0, 0, 6.6)), -0.1), "margin behind baseline")
+	_check(is_equal_approx(MatchManager.boundary_margin(Vector3(3.3, 0, -6.9)), -0.5), "margin beyond corner")
+	var calls: Array = []
+	var cb := func(p: Vector3, m: float, is_in: bool) -> void: calls.append([p, m, is_in])
+	Events.line_call.connect(cb)
+	_new_match()
+	_serve(1)  # +1 serves, -1 returns → last hitter -1, aiming at side +1
+	_drone.went_down.emit(Vector3(3.07, 0.4, 3.0), 0, false)
+	_check(calls.size() == 1, "close OUT → one line call")
+	if calls.size() == 1:
+		_check(not calls[0][2] and absf(calls[0][1] - 0.07) < 0.001, "OUT · 7 cm (got %s)" % str(calls[0]))
+		_check(is_equal_approx(calls[0][0].y, 0.0), "call position on the ground")
+	_check(_events.back() == "point:1:OUT", "close OUT still scores OUT")
+	_serve(1)
+	_drone.went_down.emit(Vector3(-1.0, 0.4, -6.47), -1, true)
+	_check(calls.size() == 2 and calls[1][2] and absf(calls[1][1] - 0.03) < 0.001, "IN · 3 cm on the baseline")
+	_serve(1)
+	_drone.went_down.emit(Vector3(0.5, 0.4, -3.0), -1, true)
+	_drone.hit_net.emit(Vector3.ZERO)
+	_check(calls.size() == 2, "no line call far from the lines / on the net")
+	_serve(0)
+	_drone.hit_net.emit(Vector3(0, 1.0, 0))
+	_check(calls.size() == 2, "no line call for NET")
+	Events.line_call.disconnect(cb)
+	_mm.stop_match()
+
+
+func _test_celebrations() -> void:
+	print("celebrations")
+	_new_match()
+	_drone.celebrations.clear()
+	_point_to(1)
+	_check(_drone.celebrations.is_empty(), "short rally: no celebration")
+	_serve(7)  # 8 hits
+	_check(_mm.rally_hits == 8, "rally of 8 (got %d)" % _mm.rally_hits)
+	var winner := -_drone.last_hitter_side
+	_drone.went_down.emit(Vector3(0, 0.4, 3.0 * _drone.last_hitter_side), _drone.last_hitter_side, true)
+	_check(_drone.celebrations == [winner], "long rally celebrates the winner (%s)" % str(_drone.celebrations))
+	_check(_mm.longest_rally == 8, "longest rally tracked")
+	_drone.celebrations.clear()
+	var s := _mm.server_side
+	_drone.strike({}, s)
+	Events.drone_hit.emit(s, 0, {"kind": "serve"})
+	_drone.strike({}, -s)
+	Events.drone_hit.emit(-s, 0, {"kind": "smash"})
+	_drone.went_down.emit(Vector3(0, 0.4, 2.0 * s), s, true)
+	_check(_drone.celebrations == [-s], "smash winner celebrates (%s)" % str(_drone.celebrations))
+	_mm.stop_match()
+
+
+func _test_pit_stops() -> void:
+	print("pit stops")
+	_new_match()
+	_drone.swap_calls = 0
+	_drone.battery = 0.6
+	_point_to(1)
+	_check(_drone.swap_calls == 0, "no swap with a healthy battery")
+	_drone.battery = 0.15
+	var serves := _drone.serve_calls.size()
+	_point_to(1)
+	_check(_drone.swap_calls == 1 and _mm.pit_stops == 1, "swap when needs_battery_swap()")
+	_check(_drone.serve_calls.size() == serves + 1 and _mm.phase == MatchManager.Phase.SERVE, "serve follows the pit stop")
+	_check(is_equal_approx(_drone.battery, 1.0), "battery full after swap")
+	# game break: swap below 50 %
+	_new_match(3, 2)
+	_drone.swap_calls = 0
+	_point_to(1)
+	_point_to(1)
+	_drone.battery = 0.45
+	_point_to(1)
+	_check(_events.has("game:1"), "game 1 over")
+	_check(_drone.swap_calls == 1, "swap at the game break when < 50 %")
+	_check(_mm.phase == MatchManager.Phase.SERVE, "game 2 serve after the swap")
 	_mm.stop_match()

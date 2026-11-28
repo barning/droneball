@@ -29,6 +29,10 @@ var _shake_toggle: CheckButton
 var _volume_slider: HSlider
 var _volume_value: Label
 var _fullscreen_toggle: CheckButton
+var _wind_toggle: CheckButton
+var _crowd_slider: HSlider
+var _crowd_value: Label
+var _crowd_volume := 0.8
 
 var _fade: Tween
 var _length_index := 0
@@ -64,6 +68,14 @@ func _ready() -> void:
 	_settings_panel = _build_settings()
 	_wire_focus()
 	_play_btn.grab_focus.call_deferred()
+	# Dev: `-- --menu-panel=howto|settings` opens a panel at start (for screenshots).
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--menu-panel="):
+			await get_tree().create_timer(0.5).timeout
+			if arg.ends_with("howto"):
+				_toggle_panel(_howto_panel, _howto_btn)
+			else:
+				_toggle_panel(_settings_panel, _settings_btn)
 
 
 # ======================================================================== layout
@@ -248,6 +260,7 @@ func _build_howto() -> PanelContainer:
 	_section(a, "THE SPORT", "The ball is a [b]caged micro-drone[/b] with its own autopilot. Your smart paddle reads your swing and sends it a strike — the drone flies the arc itself and [b]projects its landing spot[/b] on the floor.")
 	_section(a, "SCORING", "• Drone sinks below 45 cm in a half → point to the [b]other[/b] side\n• Down outside the lines → point against the [b]last hitter[/b]\n• Into the net → point against the hitter\n• One touch per side · every return [b]+4 % speed[/b] (max +60 %)\n• Winner serves · game to 11, win by 2, cap 15")
 	_section(b, "SHOTS", "• [b]Hold[/b] to wind up, [b]release[/b] to swing — catch it near chest height, just in front\n• Light charge = placement, full charge = drive\n• [b]Aim[/b] with the move stick as you release: sideways, up = deep, down = short\n• [b]Smash[/b]: drone high near the net + strong charge\n• [b]Lob[/b]: high, slow and deep — a safe reset\n• [b]Drop[/b]: tiny charge near the net\n• [b]Dash[/b]: quick lunge (1.2 s cooldown)")
+	_section(b, "LINE CALLS · PIT STOPS · WIND", "• Down within 25 cm of a line → [b]Hawk-Eye call[/b]: IN / OUT and the gap in cm (on the line is in)\n• Low drone battery → [b]pit stop[/b]: a quick pack swap at the pad before the next serve\n• [b]Wind[/b]: the autopilot holds its line, but the drone leans and drifts in the hover")
 
 	var grid := GridContainer.new()
 	grid.columns = 4
@@ -340,7 +353,35 @@ func _build_settings() -> PanelContainer:
 		DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_FULLSCREEN if on else DisplayServer.WINDOW_MODE_WINDOWED))
 	v.add_child(_setting_row("FULLSCREEN", "Toggle the window mode", _fullscreen_toggle))
 
-	for c: Control in [_shake_toggle, _volume_slider, _fullscreen_toggle]:
+	_wind_toggle = CheckButton.new()
+	_wind_toggle.button_pressed = Wind.enabled
+	_wind_toggle.toggled.connect(func(on: bool) -> void:
+		Wind.set_enabled(on)
+		_save_settings())
+	v.add_child(_setting_row("WIND", "Breeze and gusts in the park", _wind_toggle))
+
+	var crowd_box := UiTheme.hbox(14)
+	_crowd_slider = HSlider.new()
+	_crowd_slider.min_value = 0.0
+	_crowd_slider.max_value = 100.0
+	_crowd_slider.step = 5.0
+	_crowd_slider.custom_minimum_size = Vector2(200, 28)
+	_crowd_slider.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	_crowd_slider.value = roundf(_crowd_volume * 100.0)
+	_crowd_value = UiTheme.label("", 17, UiTheme.TEXT, 800)
+	_crowd_value.custom_minimum_size = Vector2(52, 0)
+	_crowd_value.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_crowd_slider.value_changed.connect(func(val: float) -> void:
+		_apply_crowd_volume(val / 100.0)
+		_crowd_value.text = "%d%%" % roundi(val))
+	_crowd_slider.drag_ended.connect(func(_changed: bool) -> void: _save_settings())
+	_crowd_slider.focus_exited.connect(_save_settings)
+	_crowd_value.text = "%d%%" % roundi(_crowd_slider.value)
+	crowd_box.add_child(_crowd_slider)
+	crowd_box.add_child(_crowd_value)
+	v.add_child(_setting_row("CROWD", "Spectator murmur and cheers", crowd_box))
+
+	for c: Control in [_shake_toggle, _volume_slider, _fullscreen_toggle, _wind_toggle, _crowd_slider]:
 		UiTheme.hover_focus(c)
 	v.add_child(_back_button(pc))
 	return pc
@@ -382,11 +423,12 @@ func _wire_focus() -> void:
 		c.focus_previous = c.focus_neighbor_top
 		c.focus_next = c.focus_neighbor_bottom
 	# Settings panel: vertical loop through its controls.
-	var sc: Array[Control] = [_shake_toggle, _volume_slider, _fullscreen_toggle, _settings_panel.get_meta("first_focus")]
+	var sc: Array[Control] = [_shake_toggle, _volume_slider, _fullscreen_toggle, _wind_toggle, _crowd_slider,
+		_settings_panel.get_meta("first_focus")]
 	for i in sc.size():
 		sc[i].focus_neighbor_top = sc[i].get_path_to(sc[posmod(i - 1, sc.size())])
 		sc[i].focus_neighbor_bottom = sc[i].get_path_to(sc[posmod(i + 1, sc.size())])
-		if sc[i] != _volume_slider:
+		if sc[i] != _volume_slider and sc[i] != _crowd_slider:
 			sc[i].focus_neighbor_left = sc[i].get_path_to(sc[i])
 			sc[i].focus_neighbor_right = sc[i].get_path_to(sc[i])
 	_settings_panel.set_meta("first_focus", _shake_toggle)
@@ -528,10 +570,20 @@ func _apply_volume(linear: float) -> void:
 	AudioServer.set_bus_mute(bus, linear <= 0.001)
 
 
+func _apply_crowd_volume(linear: float) -> void:
+	_crowd_volume = clampf(linear, 0.0, 1.0)
+	var bus := Crowd.ensure_bus()
+	AudioServer.set_bus_volume_db(bus, linear_to_db(maxf(_crowd_volume, 0.0001)))
+	AudioServer.set_bus_mute(bus, _crowd_volume <= 0.001)
+
+
 func _load_settings() -> void:
 	var cfg := ConfigFile.new()
 	if cfg.load(SETTINGS_PATH) != OK:
+		_apply_crowd_volume(_crowd_volume)
 		return
+	Wind.set_enabled(bool(cfg.get_value("settings", "wind", true)))
+	_apply_crowd_volume(float(cfg.get_value("settings", "crowd_volume", _crowd_volume)))
 	GameConfig.camera_shake_enabled = bool(cfg.get_value("settings", "camera_shake", true))
 	_apply_volume(float(cfg.get_value("settings", "volume", 1.0)))
 	GameConfig.difficulty = clampi(int(cfg.get_value("match", "difficulty", 1)), 0, 2) as GameConfig.Difficulty
@@ -542,6 +594,8 @@ func _save_settings() -> void:
 	var cfg := ConfigFile.new()
 	cfg.set_value("settings", "camera_shake", GameConfig.camera_shake_enabled)
 	cfg.set_value("settings", "volume", _volume_slider.value / 100.0 if _volume_slider else db_to_linear(GameConfig.master_volume_db))
+	cfg.set_value("settings", "wind", Wind.enabled)
+	cfg.set_value("settings", "crowd_volume", _crowd_volume)
 	cfg.set_value("match", "difficulty", int(GameConfig.difficulty))
 	cfg.set_value("match", "length", _length_index)
 	cfg.save(SETTINGS_PATH)
