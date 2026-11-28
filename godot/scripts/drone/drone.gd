@@ -41,20 +41,30 @@ extends Node3D
 signal went_down(position: Vector3, side: int, in_bounds: bool)
 signal hit_net(position: Vector3)
 signal arrived_for_serve()
-## Wave-2 API (stubs; the gameplay agent implements them):
-##   var battery: float                  1.0 full → 0.0. Drains with thrust. Emits Events.battery_changed.
+## Wave-2 API:
+##   var battery: float                  1.0 full → 0.0. Drains with thrust (a game to 11 uses ~60-80 %).
+##                                       Emits Events.battery_changed whenever it moved by >= 1 %.
+##                                       Low battery is cosmetic only: amber blink segment on the LED ring,
+##                                       props a touch lower in pitch.
 ##   func needs_battery_swap() -> bool  battery < 0.2
-##   func swap_battery() -> void         fly to pad, land, swap pack (~3 s, LED charge animation), battery = 1.
-##                                       Emits Events.pit_stop(true/false) and battery_swapped. A later
-##                                       go_to_serve() must still work (queue it or cancel the swap cleanly).
-##   func celebrate(winner_side: int)   short flourish after a point (e.g. climb + flip, LED in winner colour).
-##                                       Only from DEAD; any go_to_serve()/park() cancels it.
+##   func swap_battery() -> void         fly to the pad, land, swap the pack (PIT_SWAP_TIME, LED charge
+##                                       animation), battery = 1. Emits Events.pit_stop(true) at once and
+##                                       battery_swapped + Events.pit_stop(false) when done. Called mid-FLIGHT
+##                                       it waits for the flight to end. go_to_serve() during the pit stop is
+##                                       queued and runs right after the swap; park() just drops that queue.
+##   func is_in_pit_stop() -> bool
+##   var pit_progress: float             0..1 progress of the pack swap (visuals)
+##   func celebrate(winner_side: int)   after a point: climb ~1.5 m, barrel roll, LED sweep in the winner's
+##                                       colour, then hover. Only from DEAD; go_to_serve()/park() cancel it.
+##   var celebrating: bool, celebrate_time: float, celebrate_side: int   (visuals)
+## Wind (autoload Wind, read-only): the autopilot compensates on planned paths, so predictions stay
+## exact to a few cm; visible effects only (hover drift of a few cm, lean into the wind, gust wobble).
 signal battery_swapped()
 
 enum State { PARKED, RETURNING, TO_SERVE, SERVE_HOVER, FLIGHT, DEAD }
 
 const GRAVITY := 9.81
-const CAGE_RADIUS := 0.21
+const CAGE_RADIUS := 0.25
 const LANDED_HEIGHT := CAGE_RADIUS + 0.005   ## centre height above the pad when landed
 const DEAD_HOVER_HEIGHT := 0.35
 const CRUISE_HEIGHT := 2.8                   ## altitude used to hop over the net between points
@@ -64,6 +74,12 @@ const FLIGHT_KP := 70.0
 const FLIGHT_KD := 16.0
 const FLIGHT_CORRECTION_ACCEL := 25.0        ## max controller correction on top of the plan
 const TURBULENCE := 0.45                     ## m/s² of gusty disturbance in flight
+const WIND_FLIGHT_PUSH := 0.22               ## m/s² of gust push per m/s of wind (controller corrects)
+const WIND_HOVER_DRIFT := 0.012              ## hover set-point drift per m/s of wind
+const BATTERY_DRAIN := 0.0026                ## per second at hover thrust
+const BATTERY_LOW := 0.2
+const PIT_SWAP_TIME := 3.0
+const CELEBRATE_CLIMB := 1.5
 
 var state: State = State.PARKED
 var last_hitter_side: int = 0
@@ -95,6 +111,17 @@ var _dead_spot := Vector3.ZERO
 var _dead_hold_spot := false
 var _landing := false
 
+# --- battery / pit stop / celebrate ---
+var pit_progress: float = 0.0
+var celebrating: bool = false
+var celebrate_time: float = 0.0
+var celebrate_side: int = 0
+var _battery_emitted := 1.0
+var _pit_phase := 0            ## 0 none, 1 heading to the pad, 2 swapping on the pad
+var _pit_t := 0.0
+var _pit_queued_serve := 0
+var _cel_base := Vector3.ZERO
+
 var _visuals: DroneVisuals
 var _audio: DroneAudio
 
@@ -120,19 +147,47 @@ var battery: float = 1.0
 
 
 func needs_battery_swap() -> bool:
-	return battery < 0.2
+	return battery < BATTERY_LOW
+
+
+func is_in_pit_stop() -> bool:
+	return _pit_phase != 0
 
 
 func swap_battery() -> void:
-	battery = 1.0
-	battery_swapped.emit.call_deferred()
+	if _pit_phase != 0:
+		return
+	_pit_phase = 1
+	_pit_t = 0.0
+	pit_progress = 0.0
+	_pit_queued_serve = 0
+	celebrating = false
+	Events.pit_stop.emit(true)
+	if state != State.FLIGHT:
+		_start_return()
 
 
-func celebrate(_winner_side: int) -> void:
-	pass
+func celebrate(winner_side: int) -> void:
+	if state != State.DEAD or _pit_phase != 0:
+		return
+	celebrating = true
+	celebrate_time = 0.0
+	celebrate_side = winner_side
+	var gp := global_position
+	_cel_base = Vector3(gp.x, maxf(gp.y, DEAD_HOVER_HEIGHT), gp.z)
+	if _dead_hold_spot:
+		_cel_base = _dead_spot
 
 
 func park() -> void:
+	_pit_queued_serve = 0
+	celebrating = false
+	if _pit_phase != 0:
+		return   # already heading to / sitting on the pad for the swap
+	_start_return()
+
+
+func _start_return() -> void:
 	tumble_left = 0.0
 	_landing = false
 	state = State.RETURNING
@@ -147,6 +202,10 @@ func serve_point(server_side: int) -> Vector3:
 
 
 func go_to_serve(server_side: int) -> void:
+	celebrating = false
+	if _pit_phase != 0:
+		_pit_queued_serve = 1 if server_side >= 0 else -1
+		return
 	last_hitter_side = 0
 	tumble_left = 0.0
 	_landing = false
@@ -249,6 +308,9 @@ func sim_step(delta: float) -> void:
 		return
 	sim_time += delta
 	strike_kick = maxf(strike_kick - delta * 2.5, 0.0)
+	_update_battery(delta)
+	if _pit_phase == 1 and state != State.FLIGHT and state != State.RETURNING and state != State.PARKED:
+		_start_return()   # a swap requested mid-flight starts once the flight is over
 	var prev := global_position
 	match state:
 		State.FLIGHT:
@@ -256,7 +318,7 @@ func sim_step(delta: float) -> void:
 			_check_rules(prev, global_position)
 		State.SERVE_HOVER:
 			var bob := Vector3(sin(sim_time * 1.3) * 0.012, sin(sim_time * 2.1) * 0.03, cos(sim_time * 1.7) * 0.012)
-			_arrive(_serve_target + bob, 1.5, 6.0, delta)
+			_arrive(_serve_target + bob + _wind_drift(), 1.5, 6.0, delta)
 		State.TO_SERVE:
 			_route_to(_serve_target, delta)
 			if not _serve_announced and global_position.distance_to(_serve_target) < 0.07 and velocity.length() < 0.3:
@@ -267,6 +329,7 @@ func sim_step(delta: float) -> void:
 			_sim_return(delta)
 		State.PARKED:
 			_sim_parked()
+			_sim_pit(delta)
 		State.DEAD:
 			_sim_dead(delta)
 
@@ -291,7 +354,61 @@ func _turbulence() -> Vector3:
 	return Vector3(
 		sin(t * 3.1) + 0.6 * sin(t * 7.3 + 1.2),
 		0.5 * sin(t * 4.7 + 2.0),
-		sin(t * 2.6 + 0.7) + 0.6 * sin(t * 6.1 + 2.9)) * (TURBULENCE / 1.6)
+		sin(t * 2.6 + 0.7) + 0.6 * sin(t * 6.1 + 2.9)) * (TURBULENCE / 1.6) * (1.0 + Wind.gust)
+
+
+## Gust push in flight: unsteady part of the wind (the autopilot's feed-forward already
+## cancels the steady part), a small lateral wobble the controller corrects.
+func _wind_push() -> Vector3:
+	var w := Wind.velocity
+	if w.length_squared() < 0.0001:
+		return Vector3.ZERO
+	var t := sim_time
+	var flutter := 0.55 * sin(t * 5.3 + 0.4) + 0.45 * sin(t * 8.9 + 2.2)
+	var side := Vector3(-w.z, 0.0, w.x).normalized()
+	return (w * (0.6 * Wind.gust + 0.25 * flutter) + side * w.length() * 0.3 * flutter * (0.3 + Wind.gust)) \
+			* WIND_FLIGHT_PUSH
+
+
+## Hover set-point offset: the position hold gives a few cm downwind in gusts.
+func _wind_drift() -> Vector3:
+	var w := Wind.velocity
+	var wob := 0.5 + 0.5 * sin(sim_time * 1.9) * sin(sim_time * 0.7 + 1.0)
+	return (w * WIND_HOVER_DRIFT * (0.35 + 0.9 * Wind.gust * wob)).limit_length(0.09)
+
+
+func _update_battery(delta: float) -> void:
+	if state == State.PARKED or _pit_phase == 2:
+		return
+	var thrust := (accel + Vector3(0.0, GRAVITY, 0.0)).length() / GRAVITY
+	var rate := BATTERY_DRAIN * (0.4 + 0.6 * clampf(thrust, 0.0, 3.0))
+	battery = maxf(battery - rate * delta, 0.0)
+	if absf(battery - _battery_emitted) >= 0.01:
+		_battery_emitted = battery
+		Events.battery_changed.emit(battery)
+
+
+func _sim_pit(delta: float) -> void:
+	if _pit_phase == 1:
+		_pit_phase = 2
+		_pit_t = 0.0
+	if _pit_phase != 2:
+		return
+	_pit_t += delta
+	pit_progress = clampf(_pit_t / PIT_SWAP_TIME, 0.0, 1.0)
+	if _pit_t < PIT_SWAP_TIME:
+		return
+	_pit_phase = 0
+	pit_progress = 0.0
+	battery = 1.0
+	_battery_emitted = battery
+	Events.battery_changed.emit(battery)
+	battery_swapped.emit()
+	Events.pit_stop.emit(false)
+	if _pit_queued_serve != 0:
+		var s := _pit_queued_serve
+		_pit_queued_serve = 0
+		go_to_serve(s)
 
 
 func _sim_flight(delta: float) -> void:
@@ -300,7 +417,7 @@ func _sim_flight(delta: float) -> void:
 	var ff := Vector3(0.0, -_g, 0.0)
 	var corr := (_plan_pos(_t) - pos) * FLIGHT_KP + (_plan_vel(_t) - velocity) * FLIGHT_KD
 	corr = corr.limit_length(FLIGHT_CORRECTION_ACCEL)
-	_integrate(ff + corr + _turbulence(), delta)
+	_integrate(ff + corr + _turbulence() + _wind_push(), delta)
 	_t += delta
 
 
@@ -353,13 +470,19 @@ func _sim_dead(delta: float) -> void:
 	if tumble_left > 0.0:
 		tumble_left -= delta
 		_integrate(Vector3(0.0, -GRAVITY * 0.85, 0.0) - velocity * 0.8, delta)
+	elif celebrating:
+		celebrate_time += delta
+		var top := _cel_base + Vector3(0.0, CELEBRATE_CLIMB, 0.0)
+		var bob := Vector3(0, sin(sim_time * 2.3) * 0.03, 0)
+		_arrive(top + bob + _wind_drift(), 3.2, 12.0, delta)
 	elif _dead_hold_spot:
 		var bob := Vector3(0, sin(sim_time * 2.3) * 0.02, 0)
 		_arrive(_dead_spot + bob, 2.0, 12.0, delta)
 	else:
 		# safe auto-hover: brake horizontally, climb/settle to DEAD_HOVER_HEIGHT
 		var vy := clampf((DEAD_HOVER_HEIGHT + sin(sim_time * 2.3) * 0.02 - global_position.y) * 4.0, -2.0, 2.0)
-		var a := ((Vector3(0.0, vy, 0.0) - velocity) * 5.0).limit_length(20.0)
+		var drift := Vector3(Wind.velocity.x, 0.0, Wind.velocity.z) * 0.02 * Wind.gust
+		var a := ((Vector3(0.0, vy, 0.0) + drift - velocity) * 5.0).limit_length(20.0)
 		_integrate(a, delta)
 	_floor_contact()
 

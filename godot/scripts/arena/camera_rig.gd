@@ -30,6 +30,9 @@ const SHAKE_DECAY := 1.6            ## trauma per second
 const SHAKE_MAX_ANGLE := 2.6        ## degrees at trauma 1
 const SHAKE_MAX_OFFSET := 0.18      ## metres at trauma 1
 const HANDHELD_ANGLE := 0.12        ## degrees
+const FRAME_TOP_MARGIN := 9.0       ## degrees the drone stays below the top edge (HUD + breathing room)
+const FRAME_TILT_SHARE := 0.6       ## share of a framing correction done by tilting up (rest: wider FOV)
+const FRAME_MAX_FOV := 64.0
 
 var drone: Node3D
 var players: Array = []
@@ -192,6 +195,7 @@ func _apply(dt: float) -> void:
 	camera.fov = _fov
 
 
+
 ## Returns [position, look_at, fov].
 func _gameplay_target() -> Array:
 	var d := _drone_pos()
@@ -208,7 +212,33 @@ func _gameplay_target() -> Array:
 	var high := clampf((d.y - 3.0) / 3.0, 0.0, 1.0)
 	var pos := Vector3(cam_x, BASE_HEIGHT + high * 0.6, cam_z + high * 0.4)
 	var look := Vector3(look_x, LOOK_Y + high * 0.5, look_z)
-	return [pos, look, BASE_FOV + high * 2.0]
+	var fov := BASE_FOV + high * 2.0
+	# Keep high drones (lobs, celebrations) in frame: anticipate a little, then tilt up and
+	# widen just enough that the drone stays FRAME_TOP_MARGIN below the top edge.
+	var top := d
+	var dr := drone as Drone
+	if dr != null and dr.state == Drone.State.FLIGHT:
+		for ta: float in [0.25, 0.5]:
+			var pp := dr.predict_position(ta)
+			if pp.y > top.y:
+				top = pp
+	top.y += 0.6
+	var elev_top := _elevation(pos, top)
+	var elev_look := _elevation(pos, look)
+	var excess := elev_top - elev_look - (fov * 0.5 - FRAME_TOP_MARGIN)
+	if excess > 0.0:
+		var tilt := excess * FRAME_TILT_SHARE
+		var widen := minf((excess - tilt) * 2.0, FRAME_MAX_FOV - fov)
+		tilt = excess - widen * 0.5
+		fov += widen
+		var hd := Vector2(look.x - pos.x, look.z - pos.z).length()
+		look.y = pos.y + hd * tan(deg_to_rad(elev_look + tilt))
+	return [pos, look, fov]
+
+
+## Vertical angle (degrees) of [param p] seen from [param from].
+static func _elevation(from: Vector3, p: Vector3) -> float:
+	return rad_to_deg(atan2(p.y - from.y, Vector2(p.x - from.x, p.z - from.z).length()))
 
 
 ## Slow cinematic orbit at varying radius and height, looking at the action.

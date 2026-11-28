@@ -26,12 +26,17 @@ extends CharacterBody3D
 ## Extra read-only state (for camera/UI/AI): swing_state, charge, last_shot,
 ##   last_contact_quality, can_hit_drone() (reach + rules), get_facing() (unit ground vector).
 ##
+## Pressure: the contact quality handed to ShotCalc is the raw timing quality reduced by
+## _contact_pressure() (incoming pace, rally speed, running/dashing, stretching), so fast
+## rallies and scrambles produce errors. Feedback on contact: brain.on_contact(shot) (rumble),
+## a short visual hit-stop of the swing pose and a paddle flare (never Engine.time_scale).
+##
 ## Swing model: hold = wind-up (charge 0→1 over CHARGE_TIME). Release = swing with a
 ## SWING_WINDOW contact window. Inside the window the smart paddle makes contact at the
 ## best moment it can see: as soon as the drone is in reach and the timing quality has
 ## stopped improving (or is already near-perfect, or the window is about to close).
 
-const MAX_SPEED := 5.5
+const MAX_SPEED := 5.0
 const ACCEL := 25.0
 const DECEL := 38.0
 const DASH_BURST := 4.0
@@ -47,8 +52,14 @@ const SWING_MOVE_FACTOR := 0.8   ## speed factor during the contact window
 const TURN_RATE := 11.0
 const SWEET_SPOT_DIST := 0.8
 const OVERHEAD_HEIGHT := 1.95
+const OVERHEAD_SWEET_HEIGHT := 2.3   ## sweet spot of the overhead (smash) swing
 const ASSIST_SPEED := 1.1        ## max auto-step speed toward the ideal contact spot
 const ASSIST_RANGE := 2.1
+## Pressure: timing tolerance shrinks with incoming pace, rally speed, running/lunging at
+## contact and stretching for the drone. quality = raw_quality * (1 - PRESSURE_Q_LOSS * pressure).
+const PRESSURE_Q_LOSS := 0.6
+const PRESSURE_MAX := 1.2
+const HITSTOP_TIME := 0.06       ## visual only: the swing pose freezes this long on contact
 
 enum SwingState { IDLE, WINDUP, SWING, RECOVER }
 
@@ -65,11 +76,13 @@ var swing_state: SwingState = SwingState.IDLE
 var charge: float = 0.0
 var last_shot: Dictionary = {}
 var last_contact_quality: float = 0.0
+var last_contact_pressure: float = 0.0   ## 0..PRESSURE_MAX, see _contact_pressure()
 
 var _swing_button := "hit"
 var _swing_t := 0.0
 var _swing_charge := 0.0
 var _swing_aim := Vector2.ZERO
+var _swing_margin := ShotCalc.IN_MARGIN
 var _contacted := false
 var _prev_q := -1.0
 var _was_reach := false
@@ -79,6 +92,8 @@ var _overhead := false
 var _dash_t := 0.0
 var _dash_cd := 0.0
 var _yaw := 0.0
+var _since_dash := 10.0
+var _hitstop := 0.0
 var _model: PlayerModel
 var _whoosh: AudioStreamPlayer3D
 
@@ -133,9 +148,13 @@ func reset_to(pos: Vector3) -> void:
 		brain.call("on_reset")
 
 
+## (Overhead swings — wound up with the drone above OVERHEAD_HEIGHT — meet it higher.)
 func get_sweet_spot() -> Vector3:
 	var gp := global_position
-	return Vector3(gp.x, 0.0, gp.z) + get_facing() * SWEET_SPOT_DIST + Vector3.UP * Court.SWEET_SPOT_HEIGHT
+	var h := Court.SWEET_SPOT_HEIGHT
+	if _overhead and (swing_state == SwingState.WINDUP or swing_state == SwingState.SWING):
+		h = OVERHEAD_SWEET_HEIGHT
+	return Vector3(gp.x, 0.0, gp.z) + get_facing() * SWEET_SPOT_DIST + Vector3.UP * h
 
 
 func get_facing() -> Vector3:
@@ -187,7 +206,8 @@ func _physics_process(delta: float) -> void:
 
 
 func _update_swing(dt: float) -> void:
-	if _anim_t >= 0.0:
+	_hitstop = maxf(_hitstop - dt, 0.0)
+	if _anim_t >= 0.0 and _hitstop <= 0.0:
 		_anim_t += dt
 		if _anim_t > SWING_ANIM_TIME:
 			_anim_t = -1.0
@@ -231,6 +251,7 @@ func _release() -> void:
 	_swing_charge = charge
 	_swing_aim = brain.get_aim() if brain != null else Vector2.ZERO
 	_swing_aim = _swing_aim.limit_length(1.0)
+	_swing_margin = brain.get_aim_margin() if brain != null else ShotCalc.IN_MARGIN
 	_anim_t = 0.0
 	if _whoosh and _whoosh.is_inside_tree():
 		_whoosh.pitch_scale = 0.85 + 0.45 * _swing_charge
@@ -263,8 +284,30 @@ func _try_contact(dt: float) -> void:
 	_was_reach = reach
 
 
-func _make_contact(q: float) -> void:
+## How hard this contact is (0 = relaxed, ~1 = flat out). Incoming pace and rally speed
+## matter most; running at full speed, lunging out of a dash or stretching to the edge of
+## the reach add to it. A hovering serve is pressure free.
+func _contact_pressure() -> float:
+	if drone.state == Drone.State.SERVE_HOVER:
+		return 0.0
 	var dp := drone.global_position
+	var gp := global_position
+	var v_in := drone.velocity.length()
+	var pace := clampf((v_in - 4.5) / 9.0, 0.0, 1.0)
+	var rally := clampf((drone.speed_multiplier - 1.0) / (Court.RALLY_SPEED_CAP - 1.0), 0.0, 1.0)
+	var run := pow(clampf(Vector2(velocity.x, velocity.z).length() / MAX_SPEED, 0.0, 1.0), 1.5)
+	var lunge := clampf(1.0 - _since_dash / 0.45, 0.0, 1.0)
+	var reach := Vector2(dp.x - gp.x, dp.z - gp.z).length()
+	var stretch := clampf((reach - 1.05) / (Court.REACH_RADIUS - 1.05), 0.0, 1.0)
+	var p := 0.45 * pace + 0.3 * rally + 0.35 * run + 0.3 * lunge + 0.3 * stretch
+	return clampf(p, 0.0, PRESSURE_MAX)
+
+
+func _make_contact(q_raw: float) -> void:
+	var dp := drone.global_position
+	var pressure := _contact_pressure()
+	var q := clampf(q_raw * (1.0 - PRESSURE_Q_LOSS * pressure), 0.0, 1.0)
+	last_contact_pressure = pressure
 	var is_serve := is_serving and drone.state == Drone.State.SERVE_HOVER
 	var shot_in := {
 		"hitter_side": side,
@@ -276,12 +319,19 @@ func _make_contact(q: float) -> void:
 		"quality": q,
 		"speed_multiplier": drone.speed_multiplier,
 		"is_serve": is_serve,
+		"margin": _swing_margin,
 	}
 	var shot: Dictionary = ShotCalc.compute(shot_in)
 	_contacted = true
 	last_shot = shot
 	last_contact_quality = q
+	shot["pressure"] = pressure
 	drone.strike(shot, side)
+	_hitstop = HITSTOP_TIME * (1.4 if shot.get("kind", "") == "smash" else 1.0)
+	if _model:
+		_model.contact_flash(clampf(0.5 + _swing_charge * 0.5, 0.0, 1.0))
+	if brain:
+		brain.on_contact(shot)
 	Events.drone_hit.emit(side, player_index, shot)
 	Events.player_swung.emit(side, player_index, true)
 	swing_state = SwingState.RECOVER
@@ -310,6 +360,8 @@ func _update_movement(dt: float) -> void:
 		hv = (hv + dir * DASH_BURST).limit_length(MAX_SPEED + DASH_BURST)
 		_dash_t = DASH_TIME
 		_dash_cd = DASH_COOLDOWN
+		_since_dash = 0.0
+	_since_dash += dt
 
 	if _dash_t > 0.0:
 		_dash_t -= dt

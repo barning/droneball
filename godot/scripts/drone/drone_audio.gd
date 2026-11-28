@@ -92,9 +92,13 @@ func _process(delta: float) -> void:
 	var running := drone.state != Drone.State.PARKED
 	var throttle := clampf(thrust / 2.5, 0.0, 1.0) if running else 0.0
 	throttle = clampf(throttle + _spike * 0.45, 0.0, 1.0)
-	var target_freq := (165.0 + 360.0 * throttle) * lerpf(0.55, 1.0, clampf(Engine.time_scale, 0.0, 1.0))
-	var target_amp := (0.10 + 0.22 * throttle) if running else 0.0
-	_gain_db = lerpf(_gain_db, -6.0 if running else -60.0, 1.0 - exp(-delta * 4.0))
+	# gusts: the props work harder (a touch louder and higher); low battery: slightly lower pitch
+	var gust := clampf(Wind.gust * clampf(Wind.strength() / 4.0, 0.3, 1.0), 0.0, 1.0) if running else 0.0
+	var sag := 0.965 if drone.battery < Drone.BATTERY_LOW else 1.0
+	var target_freq := (165.0 + 360.0 * throttle) * (1.0 + 0.07 * gust) * sag \
+			* lerpf(0.55, 1.0, clampf(Engine.time_scale, 0.0, 1.0))
+	var target_amp := (0.10 + 0.22 * throttle) * (1.0 + 0.25 * gust) if running else 0.0
+	_gain_db = lerpf(_gain_db, (-6.0 + 2.0 * gust) if running else -60.0, 1.0 - exp(-delta * 4.0))
 	_whine.volume_db = _gain_db
 
 	# fetched per frame (holding it across frames leaks it at engine shutdown)
