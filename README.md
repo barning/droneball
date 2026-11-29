@@ -18,6 +18,11 @@ up with every return, just like in the 2014 prototype.
 
 ![Rally](docs/screenshots/rally.png)
 
+| | |
+|---|---|
+| ![Menu](docs/screenshots/menu.png) | ![Point](docs/screenshots/point.png) |
+
+
 See **[docs/GAME_DESIGN.md](docs/GAME_DESIGN.md)** for the full design: the
 real-world sport pitch, the game loop, the shot model and the architecture.
 
@@ -55,6 +60,10 @@ tools/run_selftests.sh               # headless unit/self tests per module
 tools/smoke_test.sh 20 --mode=vs_ai  # run the game headless for 20 s, fail on script errors
 tools/screenshot.sh /tmp/shot.png 8 --mode=vs_ai   # real render to PNG (Xvfb)
 ```
+
+---
+
+Third-party assets (CC0, OFL and MIT) are listed in [CREDITS.md](CREDITS.md).
 
 ---
 
