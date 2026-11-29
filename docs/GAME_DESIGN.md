@@ -83,10 +83,15 @@ with a 0.22 s contact window. If the drone is within reach during the window
 * **Timing quality** (0–1): how close the drone is to the sweet spot (≈1.2 m
   high, 0.8 m in front of the paddle) at contact. Bad timing adds scatter, so
   the shot can go wide/long (out) or flat (into the net).
-* **Smash**: when the drone is high (> 2.0 m) and the hitter is near the net
-  (|z| < 3.5 m) with ≥ 70 % charge, the shot becomes a steep, very fast smash.
+* **Smash**: drone high (> 2.0 m, overhead sweet spot at 2.3 m), hitter
+  within |z| < 4.6 m and ≥ 55 % charge → steep, very fast smash. It gets slower
+  and riskier the deeper you stand.
 * **Lob**: high apex (4.5–6 m), slow, deep. A safe reset that can be smashed back.
-* **Drop**: very little charge (< 20 %) near the net = short soft drop just over the net.
+* **Drop**: very little charge (< 20 %) within |z| < 5 m = short soft drop just over the net.
+* **Serve**: stick short = low, short serve; stick deep = high, deep serve.
+* **Pressure**: contact quality × (1 − 0.6 · pressure). Pressure grows with incoming
+  drone speed, rally speed, your running speed, a recent dash, and stretching for
+  the drone. Fast rallies get error-prone for everyone, as they should.
 
 Flight time is about 0.9–2.4 s, divided by the rally speed multiplier.
 
@@ -109,13 +114,28 @@ Flight time is about 0.9–2.4 s, divided by the rally speed multiplier.
   drone's thrust; a swoosh when you swing; a hit sound (from the original) on
   contact; the success jingle on points.
 
-## 5. Modes
+## 5. Realism systems (wave 2)
+
+* **Wind** (`Wind` autoload): the autopilot compensates, so predictions stay
+  exact (error < 2 cm). You can see it in the windsocks, flags, trees and leaves,
+  and the drone leans into gusts.
+* **Battery and pit stop**: the pack drains with thrust (about 65 % per game to
+  11). Between points, when it is under 20 %, the drone lands on the pad and
+  swaps its pack (about 3 s, with a HUD card).
+* **Line calls**: a drone that goes down within 25 cm of a line gets a
+  Hawk-Eye style card ("OUT · 7 cm").
+* **Crowd**: a small park crowd that follows the drone and cheers, groans and
+  gasps, with synthesised crowd audio.
+* **Celebrations**: after long rallies, smash winners and game wins, the drone
+  does a barrel roll in the winner's colour.
+
+## 6. Modes
 
 * **Exhibition vs AI** (Easy / Medium / Hard) — default.
 * **Local Versus** (2 players, keyboard split or two gamepads).
 * **Attract mode**: AI vs AI plays behind the main menu.
 
-## 6. Tech
+## 7. Tech
 
 * Godot **4.5**, Forward+ renderer (Metal on macOS, Vulkan on Linux).
   Everything visual is procedural (primitive meshes and materials), so there is

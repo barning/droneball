@@ -67,6 +67,8 @@ func _connect_logging() -> void:
 	Events.score_changed.connect(func(a: int, b: int, ga: int, gb: int) -> void:
 		print("[ev %.1f] SCORE %d-%d games %d-%d" % [_t, a, b, ga, gb]))
 	Events.serve_started.connect(func(s: int) -> void: print("[ev %.1f] SERVE side=%d" % [_t, s]))
+	Events.pit_stop.connect(func(a: bool) -> void: print("[ev %.1f] PIT STOP %s" % [_t, a]))
+	Events.line_call.connect(func(_p: Vector3, m: float, is_in: bool) -> void: print("[ev %.1f] LINE CALL in=%s margin=%.2f" % [_t, is_in, m]))
 	Events.match_ended.connect(func(w: int) -> void: print("[ev %.1f] MATCH END winner=%d" % [_t, w]))
 
 
