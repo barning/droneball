@@ -1,7 +1,9 @@
 class_name UiTheme
 ## Shared broadcast-style look for every Droneball UI screen: colours, fonts, the Theme
-## resource and a few widget factories. Everything is built in code from SystemFonts,
-## so nothing has to be downloaded or imported.
+## resource and a few widget factories. Fonts are bundled (OFL, see CREDITS.md) so every
+## platform renders the same: Inter for body text and labels, Barlow Condensed for display
+## text (titles, scoreboard digits, banners). Glyphs outside their Latin subset fall back
+## to the system fonts.
 
 const BG := Color(0.03, 0.045, 0.08, 0.94)
 const PANEL := Color(0.055, 0.075, 0.125, 0.92)
@@ -16,30 +18,38 @@ const BALL := Color(0.84, 1.0, 0.26)          ## serve indicator (tennis-ball ye
 const CYAN := Court.COLOR_SIDE_POS
 const ORANGE := Court.COLOR_SIDE_NEG
 
-const UI_FONTS := ["Inter", "SF Pro Text", "SF Pro", "Helvetica Neue", "Segoe UI", "Roboto",
-	"Noto Sans", "Arial", "Liberation Sans", "DejaVu Sans", "sans-serif"]
-const DISPLAY_FONTS := ["Inter Display", "Inter", "SF Pro Display", "Helvetica Neue", "Segoe UI",
-	"Roboto", "Noto Sans", "Arial", "Liberation Sans", "DejaVu Sans", "sans-serif"]
+const DISPLAY_SCALE := 1.1   ## label(): size boost for the condensed display face
+const FONT_DIR := "res://assets/third_party/fonts/"
+const INTER := {400: "inter/inter-latin-400-normal.woff2", 500: "inter/inter-latin-500-normal.woff2",
+	600: "inter/inter-latin-600-normal.woff2", 700: "inter/inter-latin-700-normal.woff2"}
+const BARLOW := {600: "barlow_condensed/barlow-condensed-latin-600-normal.woff2",
+	700: "barlow_condensed/barlow-condensed-latin-700-normal.woff2",
+	800: "barlow_condensed/barlow-condensed-latin-800-normal.woff2"}
 
 static var _fonts := {}
 static var _theme: Theme
 
 
-## A cached UI font. [param weight] 100..900, [param slant] > 0 gives a sporty italic,
-## [param display] picks the tighter display cut for big numbers/titles.
+## A cached UI font. [param weight] 100..900 (snapped to the bundled cuts), [param slant]
+## > 0 gives a sporty italic, [param display] picks Barlow Condensed for big numbers/titles.
 static func font(weight: int = 500, slant: float = 0.0, display: bool = false, spacing: int = 0) -> Font:
 	var key := "%d_%.2f_%s_%d" % [weight, slant, display, spacing]
 	if _fonts.has(key):
 		return _fonts[key]
-	var sf := SystemFont.new()
-	sf.font_names = PackedStringArray(DISPLAY_FONTS if display else UI_FONTS)
-	sf.font_weight = weight
-	sf.antialiasing = TextServer.FONT_ANTIALIASING_GRAY
-	sf.hinting = TextServer.HINTING_LIGHT
-	sf.subpixel_positioning = TextServer.SUBPIXEL_POSITIONING_AUTO
-	sf.allow_system_fallback = true
+	var cuts: Dictionary = BARLOW if display else INTER
+	var best := 0
+	for w: int in cuts:
+		if best == 0 or absi(w - weight) < absi(best - weight):
+			best = w
+	var ff := load(FONT_DIR + String(cuts[best])) as FontFile
+	ff.antialiasing = TextServer.FONT_ANTIALIASING_GRAY
+	ff.hinting = TextServer.HINTING_LIGHT
+	ff.subpixel_positioning = TextServer.SUBPIXEL_POSITIONING_AUTO
+	ff.allow_system_fallback = true
 	var fv := FontVariation.new()
-	fv.base_font = sf
+	fv.base_font = ff
+	if not display and weight > best + 50:
+		fv.variation_embolden = clampf(float(weight - best) / 400.0, 0.0, 0.5)   # Inter 800/900
 	if slant != 0.0:
 		fv.variation_transform = Transform2D(Vector2(1, 0), Vector2(-slant, 1), Vector2.ZERO)
 	if spacing != 0:
@@ -214,7 +224,8 @@ static func label(text: String, size: int = 20, col: Color = TEXT, weight: int =
 	var l := Label.new()
 	l.text = text
 	l.add_theme_font_override("font", font(weight, slant, display, spacing))
-	l.add_theme_font_size_override("font_size", size)
+	# Barlow Condensed reads smaller than Inter at the same pixel size.
+	l.add_theme_font_size_override("font_size", roundi(size * DISPLAY_SCALE) if display else size)
 	l.add_theme_color_override("font_color", col)
 	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	return l

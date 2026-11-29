@@ -1,15 +1,40 @@
 class_name PlayerModel
 extends Node3D
-## Procedural low-poly athlete built from primitives, with a padded smart paddle and the
-## strike-zone ring on the ground. Faces local -Z. Animated every frame by CourtPlayer
-## through animate(); owns no gameplay logic.
+## The athlete: the Quaternius mannequin (MannequinKit) in a team kit, driven by an
+## AnimationTree, with the padded smart paddle in the right hand and the strike-zone ring on
+## the ground. Faces local -Z. CourtPlayer calls animate() every physics frame; the model
+## owns no gameplay logic.
+##
+## Animation graph (built in code):
+##   loco   BlendSpace1D Idle / Walk / Jog_Fwd / Sprint by ground speed, time-scaled so the
+##          stride matches the speed (negative = backpedal)
+##   ready  Sword_Idle athletic stance, blended in when standing (fully when hittable)
+##   swing  Sword_Attack scrubbed by hand: wind-up holds the back-swing frame in proportion
+##          to the charge, the swing plays the strike + follow-through in SWING_ANIM_TIME.
+##          Full weight on the upper body, partial on the legs (the lunge).
+##   emote  one-shot after a point: Jump / Dance for the winner, Hit_Chest slump for the loser
+## A SkeletonModifier3D (BodyTwist) turns the hips toward the run direction while the chest
+## keeps facing the drone, and leans the body into dashes and smashes.
 
-const HIP_HEIGHT := 0.98
-const THIGH_LEN := 0.46
-const SHIN_LEN := 0.45
-const UPPER_ARM_LEN := 0.29
-const FOREARM_LEN := 0.27
 const RING_EXTENT := 1.75
+const PADDLE_HEAD := Vector3(0, -0.36, 0)   ## paddle-local centre of the face
+
+## Natural ground speeds (m/s) of the locomotion clips (measured from the foot travel).
+const WALK_SPEED := 1.0
+const JOG_SPEED := 3.2
+const SPRINT_SPEED := 4.8
+## Sword_Attack key times (s): guard, back-swing peak, contact, end of follow-through.
+const SW_GUARD := 0.06
+const SW_BACK := 0.22
+const SW_CONTACT := 0.42
+const SW_FOLLOW := 0.62
+const SW_OVERHEAD_BACK := 0.36
+const STEP_PERIOD := 0.9          ## walking.ogg holds two steps
+const WALKING_SND := preload("res://assets/third_party/kenney/walking.ogg")
+
+const UPPER_BONES := ["DEF-spine.001", "DEF-spine.002", "DEF-spine.003", "DEF-neck", "DEF-head",
+	"DEF-shoulder.L", "DEF-upper_arm.L", "DEF-forearm.L", "DEF-hand.L",
+	"DEF-shoulder.R", "DEF-upper_arm.R", "DEF-forearm.R", "DEF-hand.R"]
 
 const RING_SHADER := """
 shader_type spatial;
@@ -35,110 +60,193 @@ void fragment() {
 }
 """
 
-var team_color: Color = Court.COLOR_NEUTRAL
 
-var _root: Node3D      ## hips height / bob
-var _pelvis: Node3D    ## lower-body yaw (legs turn toward the run direction)
-var _spine: Node3D
-var _head: Node3D
-var _sh_l: Node3D
-var _sh_r: Node3D
-var _el_l: Node3D
-var _el_r: Node3D
-var _hip_l: Node3D
-var _hip_r: Node3D
-var _kn_l: Node3D
-var _kn_r: Node3D
+## Turns the lower body toward the run direction under a chest that keeps facing forward,
+## and pitches the whole body (dash lean / smash arch). Angles in radians, set every frame.
+class BodyTwist extends SkeletonModifier3D:
+	var leg_yaw := 0.0
+	var lean := 0.0
+	var chest_pitch := 0.0
+	var _hips := -1
+	var _sp1 := -1
+	var _sp3 := -1
+	var _neck := -1
+
+	func _process_modification_with_delta(_delta: float) -> void:
+		var sk := get_skeleton()
+		if sk == null:
+			return
+		if _hips < 0:
+			_hips = sk.find_bone("DEF-hips")
+			_sp1 = sk.find_bone("DEF-spine.001")
+			_sp3 = sk.find_bone("DEF-spine.003")
+			_neck = sk.find_bone("DEF-neck")
+		_turn(sk, _hips, Vector3.UP, leg_yaw)
+		_turn(sk, _hips, Vector3.RIGHT, lean)
+		_turn(sk, _sp1, Vector3.UP, -leg_yaw * 0.55)
+		_turn(sk, _sp3, Vector3.UP, -leg_yaw * 0.3)
+		_turn(sk, _sp3, Vector3.RIGHT, chest_pitch)
+		_turn(sk, _neck, Vector3.UP, -leg_yaw * 0.15)
+
+	## Rotates [param bone] by [param angle] about a skeleton-space axis.
+	static func _turn(sk: Skeleton3D, bone: int, axis: Vector3, angle: float) -> void:
+		if bone < 0 or absf(angle) < 0.0005:
+			return
+		var parent := sk.get_bone_parent(bone)
+		var pb := sk.get_bone_global_pose(parent).basis.orthonormalized() if parent >= 0 else Basis()
+		var local_axis := (pb.inverse() * axis).normalized()
+		sk.set_bone_pose_rotation(bone, Quaternion(local_axis, angle) * sk.get_bone_pose_rotation(bone))
+
+
+var team_color: Color = Court.COLOR_NEUTRAL
+var side := 0
+
+var _rig: Node3D
+var _tree: AnimationTree
+var _twist: BodyTwist
 var _paddle: Node3D
 var _edge_mat: StandardMaterial3D
-var _visor_mat: StandardMaterial3D
 var _ring_mat: ShaderMaterial
+var _body: MeshInstance3D
+var _steps: AudioStreamPlayer3D
 
-var _phase := 0.0
-var _gait := 0.0
+var _speed := 0.0
+var _leg_yaw := 0.0
+var _ready_w := 0.0
+var _swing_w := 0.0
+var _swing_t := SW_GUARD
+var _lean := 0.0
+var _chest := 0.0
+var _emote_w := 0.0
+var _emote_left := 0.0
+var _emote_hop := false
+var _emote_clock := 0.0
 var _ring_strength := 0.0
 var _time := 0.0
 var _flash := 0.0
+var _glow := 0.4
 
 
-func build(color: Color) -> void:
+## [param p_side] (+1 / -1) lets the athlete react to points won and lost (0 = never).
+func build(color: Color, p_side: int = 0) -> void:
 	team_color = color
-	var jersey := _mat(color.darkened(0.15), 0.65)
-	var jersey_trim := _mat(color.lightened(0.35), 0.5)
-	var skin := _mat(Color(0.86, 0.66, 0.52), 0.6)
-	var shorts := _mat(Color(0.07, 0.08, 0.12), 0.8)
-	var shoe := _mat(Color(0.92, 0.93, 0.95), 0.5)
-	var sole := _mat(color, 0.4)
-	sole.emission_enabled = true
-	sole.emission = color
-	sole.emission_energy_multiplier = 1.2
+	side = p_side
+	_rig = MannequinKit.instantiate()
+	_rig.name = "Mannequin"
+	_rig.rotation.y = PI   # the mannequin faces +Z
+	add_child(_rig)
+	_body = MannequinKit.mesh_instance(_rig)
+	MannequinKit.dress(_body, {
+		"top": color.darkened(0.12), "bottom": Color(0.06, 0.07, 0.1), "accent": color,
+		"skin": Color(0.78, 0.58, 0.45) if p_side >= 0 else Color(0.55, 0.38, 0.27),
+		"hair": Color(0.07, 0.05, 0.04), "shoe": Color(0.93, 0.94, 0.96),
+		"visor": 1.0, "glow": _glow, "long": 0.0, "scarf": 0.0,
+	})
+	var skel := MannequinKit.skeleton(_rig)
+	_build_tree(MannequinKit.anim_player(_rig))
+	_twist = BodyTwist.new()
+	_twist.name = "BodyTwist"
+	skel.add_child(_twist)
+	_build_paddle(skel, color)
+	_build_ring(color)
+	_steps = AudioStreamPlayer3D.new()
+	_steps.name = "Footsteps"
+	_steps.stream = WALKING_SND
+	_steps.unit_size = 4.0
+	_steps.max_db = -6.0
+	_steps.volume_db = -14.0
+	add_child(_steps)
+	if side != 0 and not Events.point_scored.is_connected(_on_point_scored):
+		Events.point_scored.connect(_on_point_scored)
+
+
+func _build_tree(ap: AnimationPlayer) -> void:
+	for nm: String in ["Sword_Idle"]:
+		ap.get_animation(nm).loop_mode = Animation.LOOP_PINGPONG
+	var bt := AnimationNodeBlendTree.new()
+	var loco := AnimationNodeBlendSpace1D.new()
+	loco.min_space = 0.0
+	loco.max_space = 10.0
+	loco.add_blend_point(_clip("Idle"), 0.0)
+	loco.add_blend_point(_clip("Walk"), WALK_SPEED)
+	loco.add_blend_point(_clip("Jog_Fwd"), JOG_SPEED)
+	loco.add_blend_point(_clip("Sprint"), SPRINT_SPEED)
+	bt.add_node("loco", loco, Vector2(0, 0))
+	bt.add_node("loco_rate", AnimationNodeTimeScale.new(), Vector2(200, 0))
+	bt.connect_node("loco_rate", 0, "loco")
+	bt.add_node("ready_clip", _clip("Sword_Idle"), Vector2(200, 150))
+	bt.add_node("ready", AnimationNodeBlend2.new(), Vector2(400, 0))
+	bt.connect_node("ready", 0, "loco_rate")
+	bt.connect_node("ready", 1, "ready_clip")
+	# Sword_Attack, frozen (time scale 0) and positioned every frame through a seek. A node
+	# output feeds one input only, so the upper-body and the leg blend get a chain each.
+	for sfx: String in ["", "_b"]:
+		bt.add_node("swing_clip" + sfx, _clip("Sword_Attack"), Vector2(0, 300))
+		bt.add_node("swing_seek" + sfx, AnimationNodeTimeSeek.new(), Vector2(200, 300))
+		bt.connect_node("swing_seek" + sfx, 0, "swing_clip" + sfx)
+		bt.add_node("swing_hold" + sfx, AnimationNodeTimeScale.new(), Vector2(400, 300))
+		bt.connect_node("swing_hold" + sfx, 0, "swing_seek" + sfx)
+	var upper := AnimationNodeBlend2.new()
+	upper.filter_enabled = true
+	for b: String in UPPER_BONES:
+		upper.set_filter_path(NodePath("Rig/Skeleton3D:" + b), true)
+	bt.add_node("swing_upper", upper, Vector2(600, 0))
+	bt.connect_node("swing_upper", 0, "ready")
+	bt.connect_node("swing_upper", 1, "swing_hold")
+	bt.add_node("swing_legs", AnimationNodeBlend2.new(), Vector2(800, 0))
+	bt.connect_node("swing_legs", 0, "swing_upper")
+	bt.connect_node("swing_legs", 1, "swing_hold_b")
+	bt.add_node("emote_clip", _clip("Dance"), Vector2(800, 300))
+	bt.add_node("emote_seek", AnimationNodeTimeSeek.new(), Vector2(1000, 300))
+	bt.connect_node("emote_seek", 0, "emote_clip")
+	bt.add_node("emote_rate", AnimationNodeTimeScale.new(), Vector2(1200, 300))
+	bt.connect_node("emote_rate", 0, "emote_seek")
+	bt.add_node("emote", AnimationNodeBlend2.new(), Vector2(1200, 0))
+	bt.connect_node("emote", 0, "swing_legs")
+	bt.connect_node("emote", 1, "emote_rate")
+	bt.connect_node("output", 0, "emote")
+
+	_tree = AnimationTree.new()
+	_tree.name = "AnimationTree"
+	_rig.add_child(_tree)
+	_tree.tree_root = bt
+	_tree.root_node = NodePath("..")
+	_tree.anim_player = _tree.get_path_to(ap)
+	_tree.set("parameters/swing_hold/scale", 0.0)
+	_tree.set("parameters/swing_hold_b/scale", 0.0)
+	_tree.set("parameters/emote_rate/scale", 1.0)
+	_tree.set("parameters/swing_seek/seek_request", SW_GUARD)
+	_tree.active = true
+
+
+func _clip(nm: String) -> AnimationNodeAnimation:
+	var a := AnimationNodeAnimation.new()
+	a.animation = nm
+	return a
+
+
+## The padded smart paddle, gripped in the right fist like a racket.
+func _build_paddle(skel: Skeleton3D, color: Color) -> void:
+	var grip := BoneAttachment3D.new()
+	grip.name = "Grip"
+	grip.bone_name = "DEF-hand.R"
+	skel.add_child(grip)
+	_paddle = Node3D.new()
+	_paddle.name = "Paddle"
+	# Hand bone: +Y runs along the fingers, +Z out of the thumb side. The shaft (paddle -Y)
+	# leaves the fist on the thumb side, the face normal (paddle X) matches the palm's.
+	_paddle.transform = Transform3D(Basis(Vector3.RIGHT, -PI * 0.5) * Basis(Vector3.RIGHT, 0.35),
+		Vector3(0.0, 0.085, -0.03))
+	grip.add_child(_paddle)
 	var dark := _mat(Color(0.12, 0.12, 0.14), 0.5)
-
-	_root = _node(self, "Root", Vector3(0, HIP_HEIGHT, 0))
-	_pelvis = _node(_root, "Pelvis", Vector3.ZERO)
-	_mesh(_pelvis, _cyl(0.165, 0.15, 0.22), shorts, Vector3(0, 0.02, 0), Vector3.ZERO, Vector3(1.0, 1.0, 0.78))
-
-	# Legs
-	for i in 2:
-		var sx := -1.0 if i == 0 else 1.0
-		var hip := _node(_pelvis, "Hip%d" % i, Vector3(0.1 * sx, -0.04, 0))
-		_mesh(hip, _cyl(0.085, 0.07, 0.24), shorts, Vector3(0, -0.1, 0))
-		_mesh(hip, _capsule(0.068, THIGH_LEN + 0.06), skin, Vector3(0, -THIGH_LEN * 0.5, 0))
-		var knee := _node(hip, "Knee", Vector3(0, -THIGH_LEN, 0))
-		_mesh(knee, _capsule(0.058, SHIN_LEN + 0.04), skin, Vector3(0, -SHIN_LEN * 0.5, 0))
-		_mesh(knee, _cyl(0.062, 0.058, 0.12), shoe, Vector3(0, -SHIN_LEN + 0.07, 0))
-		_mesh(knee, _box(Vector3(0.11, 0.08, 0.27)), shoe, Vector3(0, -SHIN_LEN - 0.01, -0.06))
-		_mesh(knee, _box(Vector3(0.115, 0.025, 0.28)), sole, Vector3(0, -SHIN_LEN - 0.05, -0.06))
-		if i == 0:
-			_hip_l = hip
-			_kn_l = knee
-		else:
-			_hip_r = hip
-			_kn_r = knee
-
-	# Torso
-	_spine = _node(_root, "Spine", Vector3(0, 0.06, 0))
-	_mesh(_spine, _capsule(0.17, 0.62), jersey, Vector3(0, 0.27, 0), Vector3.ZERO, Vector3(1.12, 1.0, 0.72))
-	_mesh(_spine, _box(Vector3(0.36, 0.05, 0.21)), jersey_trim, Vector3(0, 0.06, 0))
-	_mesh(_spine, _cyl(0.06, 0.055, 0.1), skin, Vector3(0, 0.6, 0))
-
-	_head = _node(_spine, "Head", Vector3(0, 0.66, 0))
-	_mesh(_head, _sphere(0.115), skin, Vector3(0, 0.05, 0), Vector3.ZERO, Vector3(0.95, 1.08, 1.0))
-	_mesh(_head, _sphere(0.122), dark, Vector3(0, 0.1, 0.012), Vector3.ZERO, Vector3(1.0, 0.75, 1.0))
-	_visor_mat = _mat(Color(0.03, 0.04, 0.06), 0.08)
-	_visor_mat.metallic = 0.7
-	_visor_mat.emission_enabled = true
-	_visor_mat.emission = color
-	_visor_mat.emission_energy_multiplier = 0.35
-	_mesh(_head, _sphere(0.1), _visor_mat, Vector3(0, 0.055, -0.045), Vector3.ZERO, Vector3(1.08, 0.45, 0.85))
-	_mesh(_head, _box(Vector3(0.24, 0.025, 0.2)), jersey_trim, Vector3(0, 0.125, -0.01))
-
-	# Arms
-	for i in 2:
-		var sx := -1.0 if i == 0 else 1.0
-		var sh := _node(_spine, "Shoulder%d" % i, Vector3(0.235 * sx, 0.5, 0))
-		_mesh(sh, _sphere(0.07), jersey, Vector3.ZERO)
-		_mesh(sh, _capsule(0.05, UPPER_ARM_LEN + 0.05), skin, Vector3(0, -UPPER_ARM_LEN * 0.5, 0))
-		var el := _node(sh, "Elbow", Vector3(0, -UPPER_ARM_LEN, 0))
-		_mesh(el, _capsule(0.043, FOREARM_LEN + 0.04), skin, Vector3(0, -FOREARM_LEN * 0.5, 0))
-		_mesh(el, _cyl(0.05, 0.05, 0.06), sole, Vector3(0, -FOREARM_LEN + 0.05, 0))
-		_mesh(el, _sphere(0.048), skin, Vector3(0, -FOREARM_LEN - 0.02, 0))
-		if i == 0:
-			_sh_l = sh
-			_el_l = el
-		else:
-			_sh_r = sh
-			_el_r = el
-
-	# Paddle in the right hand: points forward/up from the grip at rest.
-	_paddle = _node(_el_r, "Paddle", Vector3(0, -FOREARM_LEN - 0.02, 0))
-	_paddle.rotation = Vector3(1.75, 0, 0)
-	_mesh(_paddle, _cyl(0.018, 0.02, 0.2), dark, Vector3(0, -0.08, 0))
-	_mesh(_paddle, _cyl(0.026, 0.026, 0.04), _mat(Color(0.3, 0.3, 0.34), 0.4), Vector3(0, -0.19, 0))
+	_mesh(_paddle, _cyl(0.018, 0.02, 0.2), dark, Vector3(0, -0.06, 0))
+	_mesh(_paddle, _cyl(0.026, 0.026, 0.04), _mat(Color(0.3, 0.3, 0.34), 0.4), Vector3(0, -0.17, 0))
 	var pad := _mat(Color(0.16, 0.17, 0.2), 0.85)
 	var face := _mat(color.darkened(0.55), 0.7)
-	_mesh(_paddle, _cyl(0.165, 0.165, 0.045), pad, Vector3(0, -0.36, 0), Vector3(0, 0, PI * 0.5), Vector3(1.25, 1.0, 1.0))
-	_mesh(_paddle, _cyl(0.13, 0.13, 0.05), face, Vector3(0, -0.36, 0), Vector3(0, 0, PI * 0.5), Vector3(1.25, 1.0, 1.0))
+	var disc := Vector3(0, 0, PI * 0.5)
+	var oval := Vector3(1.25, 1.0, 1.0)
+	_mesh(_paddle, _cyl(0.165, 0.165, 0.045), pad, PADDLE_HEAD, disc, oval)
+	_mesh(_paddle, _cyl(0.13, 0.13, 0.05), face, PADDLE_HEAD, disc, oval)
 	_edge_mat = _mat(color, 0.3)
 	_edge_mat.emission_enabled = true
 	_edge_mat.emission = color
@@ -148,9 +256,10 @@ func build(color: Color) -> void:
 	torus.outer_radius = 0.182
 	torus.rings = 24
 	torus.ring_segments = 8
-	_mesh(_paddle, torus, _edge_mat, Vector3(0, -0.36, 0), Vector3(0, 0, PI * 0.5), Vector3(1.25, 1.0, 1.0))
+	_mesh(_paddle, torus, _edge_mat, PADDLE_HEAD, disc, oval)
 
-	# Strike-zone ring on the ground.
+
+func _build_ring(color: Color) -> void:
 	var ring := MeshInstance3D.new()
 	ring.name = "StrikeZone"
 	var plane := PlaneMesh.new()
@@ -177,99 +286,94 @@ func animate(dt: float, local_vel: Vector3, charge: float, swing_u: float, overh
 		dashing: bool, hittable: bool) -> void:
 	_time += dt
 	var speed := Vector2(local_vel.x, local_vel.z).length()
-	var sn := clampf(speed / 5.5, 0.0, 1.3)
-	_gait = move_toward(_gait, sn, dt * 5.0)
-	if _gait > 0.02:
-		_phase = wrapf(_phase + dt * TAU * (0.95 + speed * 0.3), 0.0, TAU)
+	_speed = lerpf(_speed, speed, 1.0 - exp(-12.0 * dt))
 
-	# Lower body turns toward the run direction (backpedal = reversed gait).
+	# Legs follow the run direction; running backwards plays the stride in reverse.
 	var leg_yaw := 0.0
 	var dir_sign := 1.0
-	if speed > 0.5:
+	if speed > 0.6:
 		var mv_yaw := atan2(-local_vel.x, -local_vel.z)
-		if absf(mv_yaw) > PI * 0.5 + 0.25:
+		if absf(mv_yaw) > PI * 0.5 + 0.2:
 			mv_yaw = wrapf(mv_yaw + PI, -PI, PI)
 			dir_sign = -1.0
-		leg_yaw = clampf(mv_yaw, -1.25, 1.25)
-	var k := 1.0 - exp(-14.0 * dt)
-	_pelvis.rotation.y = lerp_angle(_pelvis.rotation.y, leg_yaw, k)
+		leg_yaw = clampf(mv_yaw, -1.3, 1.3)
+	_leg_yaw = lerp_angle(_leg_yaw, leg_yaw, 1.0 - exp(-12.0 * dt))
 
-	var wind := charge if swing_u < 0.0 else 0.0
-	var crouch := 0.35 + 0.35 * wind
-	var s := sin(_phase)
-	var c := cos(_phase)
-	var amp := 0.7 * _gait
-	var g := _gait
+	var s := _speed
+	_tree.set("parameters/loco/blend_position", s)
+	var natural := WALK_SPEED
+	if s > JOG_SPEED:
+		natural = lerpf(JOG_SPEED, SPRINT_SPEED, clampf((s - JOG_SPEED) / (SPRINT_SPEED - JOG_SPEED), 0.0, 1.0))
+	elif s > WALK_SPEED:
+		natural = lerpf(WALK_SPEED, JOG_SPEED, (s - WALK_SPEED) / (JOG_SPEED - WALK_SPEED))
+	var rate := clampf(s / natural, 0.6, 1.5) if s > 0.3 else 1.0
+	if s > SPRINT_SPEED:
+		rate = clampf(s / SPRINT_SPEED, 1.0, 1.6)
+	_tree.set("parameters/loco_rate/scale", rate * dir_sign)
 
-	# Base (run / ready) pose -------------------------------------------------
-	var hip_l := Vector3(crouch * 0.6 * (1.0 - g) + s * amp * dir_sign, 0, -0.04)
-	var hip_r := Vector3(crouch * 0.6 * (1.0 - g) - s * amp * dir_sign, 0, 0.04)
-	var kn_l := Vector3(-(crouch * (1.0 - g) + 0.15 * g + maxf(0.0, c * dir_sign) * 1.15 * g), 0, 0)
-	var kn_r := Vector3(-(crouch * (1.0 - g) + 0.15 * g + maxf(0.0, -c * dir_sign) * 1.15 * g), 0, 0)
-	var sh_l := Vector3(-s * amp * 0.85 * dir_sign + 0.25 * (1.0 - g), 0, -0.14)
-	var sh_r := Vector3(s * amp * 0.85 * dir_sign + 0.35 * (1.0 - g), 0, 0.16)
-	var el_l := Vector3(0.55 + 0.6 * g, 0, 0)
-	var el_r := Vector3(0.75 + 0.5 * g, 0, 0)
-	var spine := Vector3(-0.1 - 0.12 * g * dir_sign - crouch * 0.15, s * 0.12 * g, 0)
-	var lean_side := clampf(local_vel.x / 5.5, -1.0, 1.0) * 0.12
-	spine.z = -lean_side
-	if dashing:
-		spine.x -= 0.25
-		hip_l.x += 0.3
-		kn_r.x -= 0.3
-	var bob := absf(c) * 0.05 * g
-	var root_y := HIP_HEIGHT - crouch * 0.07 * (1.0 - g) - 0.03 * g + bob
+	# Ready stance when standing (fully when the drone is on the strings).
+	var gait := clampf(s / JOG_SPEED, 0.0, 1.0)
+	var ready_target := (1.0 if hittable or charge > 0.0 else 0.6) * (1.0 - gait)
+	_ready_w = move_toward(_ready_w, ready_target, dt * 4.0)
+	_tree.set("parameters/ready/blend_amount", _ready_w)
 
-	# Wind-up overlay -------------------------------------------------------
-	if wind > 0.0:
-		var w := wind
-		if overhead:
-			sh_r = sh_r.lerp(Vector3(-2.7, 0, 0.35), w)
-			el_r = el_r.lerp(Vector3(1.5, 0, 0), w)
-			sh_l = sh_l.lerp(Vector3(-2.3, 0, -0.2), w)
-			el_l = el_l.lerp(Vector3(0.2, 0, 0), w)
-			spine = spine.lerp(Vector3(0.2, -0.45, 0), w)
-		else:
-			sh_r = sh_r.lerp(Vector3(-0.55, 0, 1.15), w)
-			el_r = el_r.lerp(Vector3(0.65, 0, 0), w)
-			sh_l = sh_l.lerp(Vector3(0.95, 0, -0.35), w)
-			el_l = el_l.lerp(Vector3(0.35, 0, 0), w)
-			spine = spine.lerp(Vector3(-0.2, -0.75, 0), w)
-
-	# Swing overlay ---------------------------------------------------------
+	# Wind-up / swing: scrub Sword_Attack.
+	var swing_target := 0.0
+	var leg_amount := 0.0
 	if swing_u >= 0.0:
-		var e := 1.0 - pow(1.0 - clampf(swing_u / 0.55, 0.0, 1.0), 3.0)
-		var hold := 1.0 - smoothstep(0.6, 1.0, swing_u)
-		var tsh: Vector3
-		var tel: Vector3
-		var tsp: Vector3
-		if overhead:
-			tsh = Vector3(lerpf(-2.7, 1.0, e), 0, lerpf(0.35, -0.1, e))
-			tel = Vector3(lerpf(1.5, 0.15, e), 0, 0)
-			tsp = Vector3(lerpf(0.2, -0.45, e), lerpf(-0.45, 0.35, e), 0)
-			sh_l = sh_l.lerp(Vector3(0.4, 0, -0.3), hold)
-		else:
-			tsh = Vector3(lerpf(-0.55, 1.35, e), 0, lerpf(1.15, 0.35, e))
-			tel = Vector3(lerpf(0.65, 0.25, e), 0, 0)
-			tsp = Vector3(-0.2, lerpf(-0.75, 0.7, e), 0)
-			sh_l = sh_l.lerp(Vector3(0.3, 0, -0.6), hold)
-		sh_r = sh_r.lerp(tsh, hold)
-		el_r = el_r.lerp(tel, hold)
-		spine = spine.lerp(tsp, hold)
+		var x := clampf(swing_u / 0.6, 0.0, 1.0)
+		var e := 1.0 - (1.0 - x) * (1.0 - x)
+		var back := SW_OVERHEAD_BACK if overhead else SW_BACK
+		_swing_t = lerpf(back, SW_FOLLOW, e)
+		swing_target = 1.0 - smoothstep(0.7, 1.0, swing_u)
+		leg_amount = 0.45 * swing_target
+		_swing_w = swing_target   # snap: the strike must read immediately
+	elif charge > 0.0:
+		var back := SW_OVERHEAD_BACK if overhead else SW_BACK
+		_swing_t = lerpf(SW_GUARD + 0.08, back, sqrt(charge))
+		swing_target = 1.0
+		leg_amount = 0.25
+		_swing_w = move_toward(_swing_w, swing_target, dt * 9.0)
+	else:
+		_swing_w = move_toward(_swing_w, 0.0, dt * 5.0)
+	_tree.set("parameters/swing_seek/seek_request", _swing_t)
+	_tree.set("parameters/swing_seek_b/seek_request", _swing_t)
+	_tree.set("parameters/swing_upper/blend_amount", _swing_w)
+	_tree.set("parameters/swing_legs/blend_amount", maxf(leg_amount, _swing_w * 0.2) * (1.0 - gait * 0.7))
 
-	var ka := 1.0 - exp(-(38.0 if swing_u >= 0.0 else 20.0) * dt)
-	var kl := 1.0 - exp(-26.0 * dt)
-	_hip_l.rotation = _hip_l.rotation.lerp(hip_l, kl)
-	_hip_r.rotation = _hip_r.rotation.lerp(hip_r, kl)
-	_kn_l.rotation = _kn_l.rotation.lerp(kn_l, kl)
-	_kn_r.rotation = _kn_r.rotation.lerp(kn_r, kl)
-	_sh_l.rotation = _sh_l.rotation.lerp(sh_l, ka)
-	_sh_r.rotation = _sh_r.rotation.lerp(sh_r, ka)
-	_el_l.rotation = _el_l.rotation.lerp(el_l, ka)
-	_el_r.rotation = _el_r.rotation.lerp(el_r, ka)
-	_spine.rotation = _spine.rotation.lerp(spine, ka)
-	_head.rotation = Vector3(-_spine.rotation.x * 0.6, -_spine.rotation.y * 0.5, 0)
-	_root.position.y = lerpf(_root.position.y, root_y, kl)
+	# Body lean: into dashes, arched back on a smash wind-up, over the ball on the strike.
+	var lean_t := 0.0
+	var chest_t := 0.0
+	if dashing:
+		lean_t = 0.3
+	elif s > JOG_SPEED:
+		lean_t = 0.1 * dir_sign
+	if overhead:
+		if swing_u >= 0.0:
+			chest_t = lerpf(-0.35, 0.3, clampf(swing_u / 0.4, 0.0, 1.0)) * (1.0 - smoothstep(0.6, 1.0, swing_u))
+		elif charge > 0.0:
+			chest_t = -0.4 * charge
+	_lean = lerpf(_lean, lean_t, 1.0 - exp(-10.0 * dt))
+	_chest = lerpf(_chest, chest_t, 1.0 - exp(-16.0 * dt))
+
+	# Emote after a point: cancelled as soon as the athlete has to play.
+	if _emote_left > 0.0:
+		_emote_left -= dt
+		if speed > 1.5 or charge > 0.0 or swing_u >= 0.0:
+			_emote_left = 0.0
+	_emote_w = move_toward(_emote_w, 1.0 if _emote_left > 0.0 else 0.0, dt * (5.0 if _emote_left > 0.0 else 3.0))
+	_tree.set("parameters/emote/blend_amount", _emote_w)
+	_emote_clock += dt
+	var hop := 0.0
+	if _emote_hop and _emote_w > 0.0:
+		hop = absf(sin(_emote_clock * 5.2)) * 0.22 * _emote_w
+	_rig.position.y = hop
+
+	_twist.leg_yaw = _leg_yaw * (1.0 - _emote_w)
+	_twist.lean = _lean
+	_twist.chest_pitch = _chest
+
+	_update_steps(s, hop)
 
 	# Paddle glow + strike-zone ring ---------------------------------------
 	if swing_u >= 0.0 and swing_u < 0.05:
@@ -280,7 +384,45 @@ func animate(dt: float, local_vel: Vector3, charge: float, swing_u: float, overh
 	var pulse := 0.85 + 0.15 * sin(_time * 14.0)
 	_ring_mat.set_shader_parameter("strength", _ring_strength * pulse)
 	_ring_mat.set_shader_parameter("charge", charge)
-	_visor_mat.emission_energy_multiplier = 0.35 + _ring_strength * 0.8
+	var glow := 0.4 + _ring_strength * 1.2 + charge * 0.8
+	if absf(glow - _glow) > 0.02:
+		_glow = glow
+		_body.set_instance_shader_parameter("f_glow", _glow)
+
+
+func _update_steps(speed: float, hop: float) -> void:
+	if _steps == null or not _steps.is_inside_tree():
+		return
+	var moving := speed > 1.2 and hop <= 0.0
+	if moving:
+		# walking.ogg = two steps per STEP_PERIOD; one jog/sprint cycle is two steps too.
+		var cycle := 0.917 * JOG_SPEED / clampf(speed, JOG_SPEED * 0.8, SPRINT_SPEED * 1.3)
+		_steps.pitch_scale = clampf(STEP_PERIOD / cycle, 0.8, 1.6) * (0.97 + 0.06 * sin(_time * 1.7))
+		_steps.volume_db = lerpf(-20.0, -10.0, clampf(speed / SPRINT_SPEED, 0.0, 1.0))
+		if not _steps.playing:
+			_steps.play(randf() * STEP_PERIOD)
+	elif _steps.playing:
+		_steps.stop()
+
+
+func _on_point_scored(winner: int, _reason: String, _pos: Vector3) -> void:
+	if not is_inside_tree():
+		return
+	var clip := _tree.tree_root.get_node("emote_clip") as AnimationNodeAnimation
+	if winner == side:
+		var dance := randf() < 0.35
+		clip.animation = "Dance" if dance else "Jump"
+		_emote_hop = not dance
+		_tree.set("parameters/emote_rate/scale", 1.0)
+		_emote_left = 1.3
+	else:
+		clip.animation = "Hit_Chest"
+		_emote_hop = false
+		# Hit_Chest is 0.33 s: play it slowly and hold the slumped end pose.
+		_tree.set("parameters/emote_rate/scale", 0.35)
+		_emote_left = 1.1
+	_emote_clock = 0.0
+	_tree.set("parameters/emote_seek/seek_request", 0.0)
 
 
 ## Contact feedback: the paddle edge flares (strength 0..1).
@@ -290,18 +432,10 @@ func contact_flash(strength: float) -> void:
 
 ## World position of the paddle head (for effects).
 func paddle_head_position() -> Vector3:
-	return _paddle.global_transform * Vector3(0, -0.36, 0)
+	return _paddle.global_transform * PADDLE_HEAD
 
 
 # --- builders ---------------------------------------------------------------
-
-func _node(parent: Node3D, n: String, pos: Vector3) -> Node3D:
-	var nd := Node3D.new()
-	nd.name = n
-	nd.position = pos
-	parent.add_child(nd)
-	return nd
-
 
 func _mesh(parent: Node3D, m: Mesh, mat: Material, pos: Vector3, rot: Vector3 = Vector3.ZERO,
 		scl: Vector3 = Vector3.ONE) -> MeshInstance3D:
@@ -322,15 +456,6 @@ func _mat(col: Color, rough: float) -> StandardMaterial3D:
 	return m
 
 
-func _capsule(r: float, h: float) -> CapsuleMesh:
-	var m := CapsuleMesh.new()
-	m.radius = r
-	m.height = maxf(h, r * 2.0 + 0.01)
-	m.radial_segments = 10
-	m.rings = 4
-	return m
-
-
 func _cyl(top: float, bottom: float, h: float) -> CylinderMesh:
 	var m := CylinderMesh.new()
 	m.top_radius = top
@@ -338,19 +463,4 @@ func _cyl(top: float, bottom: float, h: float) -> CylinderMesh:
 	m.height = h
 	m.radial_segments = 12
 	m.rings = 1
-	return m
-
-
-func _sphere(r: float) -> SphereMesh:
-	var m := SphereMesh.new()
-	m.radius = r
-	m.height = r * 2.0
-	m.radial_segments = 14
-	m.rings = 7
-	return m
-
-
-func _box(sz: Vector3) -> BoxMesh:
-	var m := BoxMesh.new()
-	m.size = sz
 	return m

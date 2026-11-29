@@ -114,7 +114,7 @@ func _ready() -> void:
 	_model = PlayerModel.new()
 	_model.name = "Model"
 	add_child(_model)
-	_model.build(Court.side_color(side))
+	_model.build(Court.side_color(side), side)
 	_whoosh = AudioStreamPlayer3D.new()
 	_whoosh.name = "Whoosh"
 	_whoosh.stream = PlayerSfx.whoosh()
